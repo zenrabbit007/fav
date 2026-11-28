@@ -148,6 +148,17 @@ rm -rf ~/Applications/Fav.app && cp -R build/Fav.app ~/Applications/
 open ~/Applications/Fav.app
 ```
 
+To have it running (and the hotkey live) from login, install the agent. The
+agent passes `--background`, so it starts without a window; every other launch —
+Dock icon, `open`, Finder — shows the window straight away.
+
+```sh
+sed "s|__APP__|$HOME/Applications/Fav.app|" macapp/com.max.fav.plist \
+  > ~/Library/LaunchAgents/com.max.fav.plist
+launchctl bootout gui/$(id -u)/com.max.fav 2>/dev/null
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.max.fav.plist
+```
+
 ### Search from a folder in Finder
 
 Right-click a folder → **Quick Actions → Search in Fav**. The app comes forward

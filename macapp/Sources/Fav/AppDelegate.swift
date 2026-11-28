@@ -131,6 +131,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        if launchShowsWindow, !window.isVisible {
+            // launching is not an activation grant; hop once so a cold start
+            // (Dock click, `open`) brings the window forward on the first try
+            DispatchQueue.main.async { [weak self] in self?.showWindow() }
+        }
     }
 
     /// Hidden windows do not need 2 s freshness; showing one syncs immediately.
@@ -182,8 +187,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !hasVisibleWindows { showWindow() }
+        // a Dock click or a second `open` should bring the window back even when
+        // it is only minimized or buried behind other apps
+        guard window != nil else { return true }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        showWindow()
         return true
+    }
+
+    /// The login agent starts the app with `--background` and no window; every
+    /// other launch is a person asking for it. Test and snapshot runs open or
+    /// capture their own window.
+    private var launchShowsWindow: Bool {
+        guard !CommandLine.arguments.contains("--background") else { return false }
+        return !CommandLine.arguments.contains { argument in
+            argument.hasSuffix("test") || argument.hasPrefix("--snapshot")
+        }
     }
 
     // MARK: - menu
