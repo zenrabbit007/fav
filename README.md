@@ -1,0 +1,347 @@
+# smbsearch
+
+Instant **filename** search for a Samba/SMB share hosted on Linux, queried from macOS.
+
+SMB has no server-side search and no change journal, so the only way to get
+Everything-like speed is to index the names where the files actually live and
+query that index. `smbsearch` runs on the server, keeps a SQLite FTS5 index in
+sync with `inotify`, and answers HTTP queries in single-digit milliseconds.
+
+```
+Fav.app (⌥⌘Space)  ─── /snapshot (11 MB gz, once) ──┐
+   │ replica in RAM   ◀── /changes?since=N (2 s poll) ─┤
+   │ queries locally                                   │
+fav (CLI)          ──┐                                 ├─▶  smbsearch
+browser            ──┼────────── /search ──────────────┘    (python3 + sqlite3
+                     ┘                                       + inotify)
+                                                              │ /mnt/data
+                                                              ▼
+                                             index.db (trigram FTS5 + char FTS5)
+                                             journal  (append-only change log)
+```
+
+Measured on a 937k-entry share (Ubuntu 26.04, 12-core box, 7.9 TiB):
+
+| | |
+|---|---|
+| Full index build | 21 s |
+| Query `report` / `pdf` (server) | 2 – 3 ms |
+| Query 1–2 char CJK (`报告`) (server) | 0.6 – 1.3 ms |
+| Query with suffix `2024$` (server) | ~68 ms (full scan, rare) |
+| Query, `fav` on the Mac (HTTP) | 15 – 45 ms |
+| **Query in Fav.app (local replica, no limit)** | **9 – 13 ms warm, ~25 ms after idle** |
+| Replica snapshot over the network | 11 MB gz, **1.4 s** on LAN (raw 30 MB) |
+| Replica warm start from disk cache | ~200 ms, then deltas only |
+| `report` = 516 hits, `a` = 540,969 hits | 13.1 ms / 8.7 ms, exact counts |
+| New file visible (server: inotify → journal) | **0.5 – 5 ms** |
+| New file visible in Fav.app | ≤ 2 s idle, **≤ 0.5 s while typing**, instant on ⌥⌘Space |
+| New file visible (dir without a watch, budget exhausted) | ≤ 10 s (0 such dirs here now) |
+| Rename / delete visible | same as create |
+
+## Server install (systemd system service)
+
+On the server, as root:
+
+```sh
+git clone --depth 1 https://github.com/zenrabbit007/fav.git ~/fav
+sudo ~/fav/server/install.sh
+```
+
+The script is idempotent: run it again after `git pull` to upgrade. It prints
+the URL, the certificate fingerprint and the token the clients need, and leaves
+this layout behind:
+
+| Path | What |
+|---|---|
+| `/opt/smbsearch/smbsearch.py` | the service (replaced on upgrade) |
+| `/var/lib/smbsearch/index.db` | the index, owned by the run user |
+| `/etc/smbsearch/env` | `SMBSEARCH_TOKEN=…`, mode 0600 |
+| `/etc/smbsearch/tls/` | self-signed certificate and key |
+| `/etc/smbsearch/install.conf` | the options used, so a bare re-run repeats them |
+| `/etc/systemd/system/smbsearch.service` | the unit, from `server/smbsearch.service` |
+
+Options (all remembered in `install.conf`):
+
+```sh
+sudo ./server/install.sh --root /mnt/data --map /mnt/data:/Volumes/data \
+    --port 8737 --host 0.0.0.0 --user smbsearch --san DNS:fileserver,IP:192.168.1.10
+```
+
+- `--root` is the one tree that gets indexed; `smb.conf` is never read.
+- `--map SERVER:CLIENT` rewrites result paths for the client (`--map ""` turns
+  it off).
+- `--user` defaults to whoever ran `sudo` — the share owner usually has the
+  permissions to read it.
+- `--san` adds names/addresses to a newly generated certificate. Every name and
+  address a client uses should be listed.
+
+```sh
+sudo ./server/install.sh --uninstall   # stop and remove, keep the index
+sudo ./server/install.sh --purge       # remove the index too
+```
+
+The unit starts at boot (`WantedBy=multi-user.target`), runs as the share owner,
+and is confined: `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges`,
+and the index directory as the only writable path, with the share mounted
+read-only for the service.
+
+### Upgrading from the per-user service
+
+An existing `systemctl --user smbsearch` is handled by the installer: the user
+unit is disabled and moved to `smbsearch.service.disabled`, and the certificate,
+token and index are copied into the new locations first. Because the
+certificate is reused, a client that pins its fingerprint keeps working without
+touching its settings.
+
+### inotify budget
+
+One watch per directory needs more than Ubuntu's default (155,354 watches are
+shared per user, and Jellyfin/Immich already hold ~90k):
+
+```sh
+echo 'fs.inotify.max_user_watches=524288' | sudo tee /etc/sysctl.d/60-inotify.conf
+sudo sysctl --system
+```
+
+Without it the service still works — it falls back to 10 s mtime polling for the
+directories it could not watch (`polled_dirs` in `/health`).
+
+### TLS and the token
+
+TLS is on by default: the installer generates a self-signed certificate and logs
+its SHA-256, which is the value clients pin, so no CA and no keychain install is
+involved. `--no-tls` serves plain HTTP for a loopback-only setup.
+
+```sh
+sudo systemctl status smbsearch
+sudo journalctl -u smbsearch -n 20 | grep -E "listening|sha256"
+sudo cat /etc/smbsearch/env          # SMBSEARCH_TOKEN=...
+```
+
+Every route except `/` requires `X-Token`; without it the server answers
+`403 {"error": "forbidden"}`. A token in the query string is **not** accepted —
+it would end up in URLs and logs.
+
+The unit listens on `0.0.0.0:8737` — LAN, any VPN interface, and the server
+itself:
+
+```sh
+ss -ltn | grep 8737                        # 0.0.0.0:8737
+curl -s --cacert /etc/smbsearch/tls/fav-nas.crt \
+     -H "X-Token: $SMBSEARCH_TOKEN" https://127.0.0.1:8737/health
+```
+
+Pass `--host <address>` if you want to narrow the listener to one interface
+(e.g. `--host 127.0.0.1` behind a tunnel). That is a network convenience, not
+authentication — see **Exposure** below.
+
+## macOS app (Fav)
+
+Native SwiftUI/AppKit app that runs as a **normal Mac app** — Dock icon, standard
+menu bar (Fav / Edit / Window), a normal resizable window with traffic lights, and
+⌥⌘Space from anywhere. Closing the window hides it and keeps the app (and the
+hotkey) alive; clicking the Dock icon reopens it.
+
+```sh
+cd macapp && ./make-app.sh
+rm -rf ~/Applications/Fav.app && cp -R build/Fav.app ~/Applications/
+open ~/Applications/Fav.app
+```
+
+The Dock icon comes from `Resources/icon.svg`: [`make-icon.sh`](macapp/make-icon.sh)
+rasterises it with QuickLook, composes it on the Big Sur icon grid, and writes
+`AppIcon.icns`, which `make-app.sh` copies into the bundle. Edit the SVG and
+rebuild — no rsvg or Inkscape needed.
+
+Settings → **Server** holds the host, port, `Use TLS`, the certificate SHA-256
+to pin, and the token. **Show** reveals the token, **Clear** removes it, and
+emptying the field by hand does not delete the stored value. The value itself
+comes from the server (`/etc/smbsearch/env`, printed by `install.sh`), not from the app.
+
+The token is kept in `~/Library/Application Support/Fav/token`, mode `0600` —
+not in `UserDefaults`, and deliberately **not in the Keychain**. The security
+framework binds a keychain item to the code identity that created it, and
+`make-app.sh` signs ad-hoc, so every rebuild is a new identity: macOS asks for
+access, the launchd-started app cannot answer, and its requests silently go out
+without `X-Token`. The file has the same exposure to a local process as a
+keychain item you have already allowed, but it never prompts and never gets
+invalidated. `--selftest` prints `token: 44 chars` or `token: none`, so a 403 is
+one line away from an explanation.
+
+The fingerprint is the value the server logs at startup; with it the
+self-signed certificate needs no keychain install, and a wrong pin fails the
+connection instead of silently trusting it. Leave the fingerprint empty to fall
+back to normal system trust.
+
+### No result limit, and why it is instant
+
+`Fav.app` does not query the server per keystroke. On launch it downloads the
+whole index as a compact blob — `(id, parent id, name, is_dir)` for every entry,
+30 MB raw / 11 MB gzip — and keeps it in RAM:
+
+- **names only, no paths**: paths are rebuilt from parent ids on demand, so the
+  blob is 24 MB instead of 79 MB, and a directory rename stays a single row.
+- **two arenas** (lower-cased for matching, original for display), kept dense in
+  slot order, so a query is one `memmem` pass over ~20 MB: 9–13 ms while typing,
+  ~25 ms for the first keystroke after a long idle (40 MB of pages to fault back
+  in), and no search index at all.
+- **results are ids**, not strings: a 540,969-match query costs 2 MB of
+  `[UInt32]`, and the list view materialises only visible rows — hence no
+  200-result cap anywhere.
+- **stays current** via a server-side `journal` table: `/changes?since=<seq>`
+  returns `a`/`u`/`d` ops (a few dozen bytes each, written in the same
+  transaction as the index update). The poll is **adaptive**: 0.5 s while you
+  are typing, 2 s with the window open, 30 s while it is hidden — and showing
+  the window (⌥⌘Space) syncs immediately, so you never look at stale results.
+  A rebuild issues a new `generation` id, and the client silently re-fetches
+  the snapshot.
+- cache lives in `~/Library/Application Support/Fav/`; if the NAS is unreachable
+  the app still searches the last known state.
+
+Costs: ~60 MB resident, and the local matcher has to agree with the server's SQL
+matcher — `--libtest` compares both on a fixed query set (currently 22 queries,
+all exact).
+
+It is registered to start at login via
+`~/Library/LaunchAgents/com.max.fav.plist`; remove that file + `launchctl bootout
+gui/$(id -u) ~/Library/LaunchAgents/com.max.fav.plist` to stop that.
+
+| Interaction | Action |
+|---|---|
+| ⌥⌘Space | show/hide the search window (system-wide, no permissions needed) |
+| ⌘, | Settings (also in the Fav menu) |
+| ⌘W / ⌘M / ⌘Q | close (hides) / minimize / quit |
+| type | live search, 50 ms debounce |
+| ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z | normal text editing (standard Edit menu) |
+| double-click / ⏎ | open the file |
+| context menu | Open, Reveal in Finder, Copy Path |
+| Esc | hide the window |
+
+**Share to index** (Settings): the mount point is editable and has a `Choose…`
+picker. `Detect from share` reads the volume's remount URL (`smb://user@fileserver/data`)
+to fill host, SMB URL and mount path, then calls `/health` and adopts the
+server's index root — so `/mnt/data` never has to be typed. **Host** takes any
+address that reaches the NAS — a LAN name (`nas`) or IP at home, a VPN hostname
+or MagicDNS name when you are away. ATS exceptions for local networking and
+`*.ts.net` are already in `Info.plist`.
+
+Useful flags: `--query <text>` (prefill), `--selftest <text>` (HTTP check, prints
+JSON, no UI), `--snapshot <file.png>` / `--snapshot-settings <file.png>` (render
+a window to PNG and exit), `--copytest` (verifies ⌘C/⌘V through the menu),
+`--libtest` (local vs server match counts), `--bench <query>... [n]` (raw scan
+times), `--synctest <query> <seconds>` (watch a query while the share changes),
+`--keytest` (arrow-key navigation through the result list), `--pacetest`
+(0.5 s / 2 s / 30 s polling transitions).
+
+The first request may trigger macOS's "local network" permission prompt — allow
+it, or the app cannot reach the NAS.
+
+## macOS CLI client
+
+```sh
+install -m 755 client/fav ~/bin/fav      # add ~/bin to PATH if needed
+```
+
+```sh
+fav report                  # matches, one path per line
+fav -c pdf                  # exact count (server-side count(*))
+fav -o 'ext:mkv 2023'       # open the first hit
+fav -r '^IMG'               # reveal it in Finder
+fav -j 'is:dir backup'      # raw JSON (name, path, server_path, dir)
+fav -n 500 report | fzf     # interactive pick
+```
+
+Environment overrides: `SMBSEARCH_HOST` (nas), `SMBSEARCH_PORT` (8737),
+`SMBSEARCH_SCHEME` (https), `SMBSEARCH_CERT` (paths to the NAS certificate for
+`curl --cacert`; the self-signed one is accepted when unset),
+`SMBSEARCH_MAC_ROOT` (`/Volumes/data`), `SMBSEARCH_SHARE` (`smb://user@fileserver/data`),
+`SMBSEARCH_LIMIT` (50), `SMBSEARCH_TOKEN`.
+
+Query syntax:
+
+| Token | Meaning |
+|---|---|
+| `report` | case-insensitive substring, anywhere in the name |
+| `^report` / `report$` | prefix / suffix |
+| `ext:pdf` | extension |
+| `is:dir`, `is:file` | type |
+| `a b` | both terms must match |
+
+A small browser page is served at `/`; it sends no token, so it only works when
+the server runs without one.
+
+## HTTP API
+
+All endpoints accept `GET` and require the `X-Token` header once a token is
+configured; over `--tls-cert` the request must also pass certificate validation
+(a client that pins the fingerprint does not consult the system trust store).
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /search?q=&limit=&total=1` | server-side search; `total=1` adds the exact match count |
+| `GET /snapshot` | whole index as `FAVSNAP1` binary (gzip), for client replicas |
+| `GET /changes?since=&generation=` | journal tail; `409` means "take a new snapshot" |
+| `GET /health` | counts, build age, `generation`, `seq`, watcher stats |
+| `GET /` | small browser page |
+
+Snapshot record layout: `u32 id, u32 parent_id, u16 name_len, u8 is_dir` + UTF-8
+name, ordered by id, preceded by `FAVSNAP1` + `u32 header_len` + JSON header
+(`generation`, `seq`, `count`, `root`). Entry ids are dense and stable within a
+generation, which is what lets the client index arrays by id.
+
+## How it works
+
+- **Build**: walks the tree, bulk-loads `entries`, then one
+  `INSERT INTO names(names) VALUES ('rebuild')` to build the trigram index
+  (~15 s for 937k rows). The database is built in `index.db.new` and swapped in
+  with `os.replace`, so readers never see a partial index.
+- **Live updates**: one inotify watch per directory (no polling), events applied
+  in batched transactions. Renames are handled as delete + rescan of the new path.
+- **Fallback**: inotify watches are a per-user budget shared with other apps
+  (Jellyfin alone can hold ~70k). Directories we cannot watch are tracked by
+  directory mtime and re-scanned every 10 s (`SMBSEARCH_POLL_SECONDS`), and they
+  are promoted back to real watches when the budget frees up. With
+  `fs.inotify.max_user_watches=524288` this share has **0 polled directories**
+  (70,072/70,072 watched), so every change is journaled within a few ms.
+- **Queries**: every term picks its cheapest index — ≥3 characters use the
+  trigram index (~2 ms), 1–2 character non-ASCII terms (typical for CJK, e.g.
+  `报告`) use a character-level FTS5 index over non-ASCII names (~1 ms), and
+  anchored (`^`, `$`) or very short ASCII terms use `LIKE`. Trigram cannot match
+  fewer than 3 characters, which is why the character index exists.
+- **Reconcile**: full rebuild on startup if the index is older than 10 minutes,
+  every 24 h (`--reconcile-hours`), and after an inotify queue overflow.
+- **Change log**: every `put`/`delete` also appends to `journal(seq, op, eid,
+  pid, name, dir)` in the same transaction. `pid` is the parent *id*, captured
+  while the row is written — resolving it later would fail once the parent is
+  deleted, and clients rebuild paths from it. Subtree deletes of more than 50
+  rows log a single op (clients drop the subtree by parent id). The log is
+  pruned to the newest 200k rows; a client that falls behind it resnapshots.
+
+## Operations
+
+```sh
+sudo systemctl restart smbsearch           # rebuild if older than 10 min
+sudo rm /var/lib/smbsearch/index.db*       # force a full rebuild on next start
+sudo journalctl -u smbsearch -f            # follow the log
+```
+
+`/health` reports `entries`, `watched_dirs`, `polled_dirs`, `build_seconds`,
+`errors`, `last_build_s_ago`, `generation`, `seq`, and a `polled_sample` of the
+directories currently on the polling fallback.
+
+## Notes and limits
+
+- **Names only** — no content, no metadata, no sizes in the index (adding sizes
+  or mtimes would cost ~4 bytes per entry in the snapshot if you want sorting).
+- **Stale ≤ 10 s** for the polled minority of directories; sub-second elsewhere.
+- **Exposure**: with `--tls-cert` plus a token, the API is encrypted and gated:
+  a LAN device without the token gets `403`, and a passive sniffer sees
+  ciphertext (the query strings contain the filenames you search for). Without
+  either flag the service is an open, plaintext listing of every name on the
+  share. `--host` narrows the listener but is not authentication.
+- **What the token does not do**: it is one pre-shared secret shared by all your
+  clients. It cannot be revoked per device, and anyone who obtains it (a proxy
+  log, a debug `curl`, a screenshot) can query until you rotate it — regenerate
+  `env`, restart, and update the clients.
+- The service runs as the share owner (`pi`), with `ProtectSystem=strict` and
+  `/mnt/data` read-only.

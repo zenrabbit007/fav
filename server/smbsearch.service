@@ -1,0 +1,41 @@
+# Template: install.sh substitutes the @...@ fields and writes
+# /etc/systemd/system/smbsearch.service. Do not copy this file by hand.
+[Unit]
+Description=smbsearch - real-time filename index for @ROOT@
+Documentation=https://github.com/zenrabbit007/fav
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+# SMBSEARCH_TOKEN lives here, 0600, read by systemd before privileges drop
+EnvironmentFile=-/etc/smbsearch/env
+ExecStart=/usr/bin/python3 /opt/smbsearch/smbsearch.py \
+    --root @ROOT@ \
+    --db /var/lib/smbsearch/index.db \
+    --host @BIND@ \
+    --port @PORT@ \
+    --map @MAP@ \
+    --tls-cert /etc/smbsearch/tls/fav-nas.crt \
+    --tls-key /etc/smbsearch/tls/fav-nas.key
+Restart=always
+RestartSec=5
+Nice=5
+IOSchedulingClass=idle
+
+# hardening: no writes outside the index directory, the share is read-only
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=@PROTECT_HOME@
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/smbsearch
+ReadOnlyPaths=@ROOT@
+
+[Install]
+WantedBy=multi-user.target

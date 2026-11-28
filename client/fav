@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# fav - instant filename search on the NAS share (smbsearch HTTP API).
+#
+# The server indexes /mnt/data with inotify and answers in milliseconds, so
+# this never walks the SMB share. Results are rewritten to the mounted path
+# (/Volumes/data/...) and fall back to smb:// when the share is not mounted.
+
+set -uo pipefail
+
+: "${SMBSEARCH_HOST:=fileserver}"
+: "${SMBSEARCH_PORT:=8737}"
+: "${SMBSEARCH_SCHEME:=https}"
+: "${SMBSEARCH_CERT:=}"
+: "${SMBSEARCH_MAC_ROOT:=/Volumes/data}"
+: "${SMBSEARCH_SERVER_ROOT:=/mnt/data}"
+: "${SMBSEARCH_SHARE:=smb://user@fileserver/data}"
+: "${SMBSEARCH_LIMIT:=50}"
+: "${SMBSEARCH_TOKEN:=}"
+
+usage() {
+  cat <<'EOF'
+usage: fav [options] <query>
+
+Instant filename search over the NAS index.
+
+options:
+  -n N, --limit N   max results (default 50, max 2000)
+  -o, --open        open the first result
+  -r, --reveal      reveal the first result in Finder
+  -j, --json        print raw JSON
+  -c, --count       print the exact match count
+  -h, --help        show this help
+
+query:
+  substring        case-insensitive, anywhere in the name
+  ^prefix          name starts with
+  suffix$          name ends with
+  ext:pdf          filter by extension
+  is:dir is:file   filter by type
+  several words    all must match
+EOF
+}
+
+LIMIT="$SMBSEARCH_LIMIT"
+MODE=print
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n|--limit) LIMIT="${2:?-n needs a value}"; shift 2 ;;
+    -o|--open) MODE=open; shift ;;
+    -r|--reveal) MODE=reveal; shift ;;
+    -j|--json) MODE=json; shift ;;
+    -c|--count) MODE=count; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "fav: unknown option $1" >&2; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+QUERY="$*"
+if [ -z "$QUERY" ]; then
+  usage >&2
+  exit 2
+fi
+
+BASE_URL="$SMBSEARCH_SCHEME://$SMBSEARCH_HOST:$SMBSEARCH_PORT/search"
+
+# TLS flags: validate against the NAS certificate when given, otherwise accept
+# the self-signed one (bash 3.2 has no nameref, hence a global array).
+TLS_ARGS=()
+if [ "$SMBSEARCH_SCHEME" = https ]; then
+  if [ -n "$SMBSEARCH_CERT" ]; then
+    TLS_ARGS=(--cacert "$SMBSEARCH_CERT")
+  else
+    TLS_ARGS=(--insecure)
+  fi
+fi
+
+request() {
+  local format="$1"
+  local -a args=(
+    --get --silent --show-error --fail-with-body --max-time 15
+    --data-urlencode "q=$QUERY"
+    --data "format=$format"
+    --data "limit=$LIMIT"
+  )
+  [ -n "$SMBSEARCH_TOKEN" ] && args+=(--header "X-Token: $SMBSEARCH_TOKEN")
+  curl "${args[@]}" ${TLS_ARGS[@]+"${TLS_ARGS[@]}"} "$BASE_URL"
+}
+
+open_path() {
+  local path="$1"
+  if [ -e "$path" ]; then
+    if [ "$MODE" = reveal ]; then open -R "$path"; else open "$path"; fi
+    return 0
+  fi
+  # share not mounted: hand the SMB URL to Finder instead
+  local rel="${path#"$SMBSEARCH_MAC_ROOT"/}"
+  local url="$SMBSEARCH_SHARE/$rel"
+  echo "fav: $path is not mounted, opening $url" >&2
+  open "$url"
+}
+
+case "$MODE" in
+  json)
+    request json || exit 1
+    ;;
+  count)
+    cargs=(
+      --get --silent --show-error --fail-with-body --max-time 20
+      --data-urlencode "q=$QUERY"
+      --data "limit=1" --data "total=1"
+    )
+    [ -n "$SMBSEARCH_TOKEN" ] && cargs+=(--header "X-Token: $SMBSEARCH_TOKEN")
+    curl "${cargs[@]}" ${TLS_ARGS[@]+"${TLS_ARGS[@]}"} "$BASE_URL" |
+      python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if "error" in d:
+    sys.exit("fav: " + str(d["error"]))
+print(d.get("total", d.get("count", 0)))
+'
+    ;;
+  print)
+    request plain || exit 1
+    ;;
+  open|reveal)
+    out="$(request plain)" || exit 1
+    first="$(printf '%s\n' "$out" | head -n 1)"
+    if [ -z "$first" ]; then
+      echo "fav: no match for '$QUERY'" >&2
+      exit 1
+    fi
+    open_path "$first"
+    ;;
+esac
