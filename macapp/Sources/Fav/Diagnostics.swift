@@ -39,6 +39,10 @@ enum LibraryTest {
         "report", "a", "invoice", "IMG_", "dmg", "pdf", "2024", "报告", "报",
         "^IMG", "dmg$", "ext:pdf", "is:dir", "report ext:pdf", "zzyyx",
         "is:file", "ext:.PDF", "会议", "^报告", "jpg is:file", "Copy", "copy",
+        "in:proxy", "in:proxy report", "report in:proxy", "in:/Volumes/data/tools",
+        "in:CERTS ext:crt", "is:dir in:proxy", "in:no-such-folder-xyz",
+        "in:\"MSI Afterburner\"", "in:\"MSI Afterburner\" is:dir",
+        "in:\"documents/webscrapbook\"",
     ]) -> Int32 {
         Library.shared.start()
         guard wait(until: { Library.shared.ready }, timeout: 120) else {
@@ -155,12 +159,14 @@ enum Bench {
         for query in queries {
             var samples: [Double] = []
             var count = 0
+            var sample: [UInt32] = []
             for _ in 0..<repeats {
                 var done = false
                 var elapsed = 0.0
                 Library.shared.search(query, limit: 0) { ids, ms in
                     count = ids.count
                     elapsed = ms
+                    sample = Array(ids.prefix(6))
                     done = true
                 }
                 _ = Pump.wait(until: { done }, timeout: 30)
@@ -170,6 +176,9 @@ enum Bench {
             print(String(format: "%-14@ %7d hits   min %5.1f ms  median %5.1f ms  max %5.1f ms",
                          query as NSString, count, samples.first ?? 0,
                          samples[samples.count / 2], samples.last ?? 0))
+            for slot in sample {
+                if let row = Library.shared.describe(slot) { print("    \(row.path)") }
+            }
         }
         return 0
     }

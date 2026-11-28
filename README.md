@@ -148,6 +148,19 @@ rm -rf ~/Applications/Fav.app && cp -R build/Fav.app ~/Applications/
 open ~/Applications/Fav.app
 ```
 
+### Search from a folder in Finder
+
+Right-click a folder → **Quick Actions → Search in Fav**. The app comes forward
+with the query prefilled, e.g. `in:"drivers/tools" `, and you keep typing to
+narrow inside that folder.
+
+The item is declared in `Info.plist` (`NSServices`, folder-only, Finder-only) and
+the app registers itself as the services provider at launch. It appears under
+**Quick Actions** / **Services**, not at the top level of the context menu —
+that placement needs a Finder Sync extension. If it is missing, enable it in
+System Settings → Keyboard → Keyboard Shortcuts → Services; a fresh install may
+need one log out/in for Launch Services to pick it up.
+
 The Dock icon comes from `Resources/icon.svg`: [`make-icon.sh`](macapp/make-icon.sh)
 rasterises it with QuickLook, composes it on the Big Sur icon grid, and writes
 `AppIcon.icns`, which `make-app.sh` copies into the bundle. Edit the SVG and
@@ -265,10 +278,22 @@ Query syntax:
 | `^report` / `report$` | prefix / suffix |
 | `ext:pdf` | extension |
 | `is:dir`, `is:file` | type |
+| `in:folder` | only entries whose directory path contains `folder` |
+| `in:"My Folder/2024"` | same, for names with spaces |
 | `a b` | both terms must match |
+
+`in:` matches the **directory** part of the path, case-insensitively, so
+`in:projects/2024` selects that subtree on both the server and the local
+replica. An absolute path is accepted and made relative first:
+`in:/Volumes/data/photo` and `in:/mnt/data/photo` both mean `in:photo`. A query
+may be a scope alone (`in:drivers/tools` lists the subtree).
 
 A small browser page is served at `/`; it sends no token, so it only works when
 the server runs without one.
+
+Scoped queries cost a little more: the replica walks the directory tree once per
+new scope (~20 ms for 70k directories, cached per scope and index generation),
+then each keystroke is a normal 2–20 ms scan with a bit test.
 
 ## HTTP API
 

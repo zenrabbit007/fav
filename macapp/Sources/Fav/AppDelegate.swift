@@ -21,6 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyFirstRunShareDefaults()
         buildWindow()
 
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+
         HotKeyCenter.shared.onTrigger = { [weak self] in
             self?.toggleWindow()
         }
@@ -502,5 +505,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 favLog("adopted server root \(root)")
             }
         }.resume()
+    }
+
+    // MARK: - Finder service
+
+    /// Finder -> right click a folder -> Quick Actions -> "Search in Fav".
+    @objc func searchFromFinder(
+        _ pboard: NSPasteboard,
+        userData: String,
+        error: AutoreleasingUnsafeMutablePointer<NSString>
+    ) {
+        let urls = pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] ?? []
+        let folder = urls.first {
+            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        } ?? urls.first
+        guard let folder else {
+            favLog("service: no folder in the pasteboard")
+            return
+        }
+
+        let fragment = FinderScope.fragment(for: folder.path, macRoot: settings.macRoot)
+        model.query = fragment.isEmpty ? "" : "in:\"\(fragment)\" "
+        favLog("service: folder=\(folder.path) query=\(model.query)")
+        showWindow()
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            NotificationCenter.default.post(name: .favFocusSearch, object: nil)
+        }
+    }
+}
+
+/// Turns a Finder folder into an `in:` fragment: relative to the mount when the
+/// folder is inside it, otherwise the folder's own name.
+enum FinderScope {
+    static func fragment(for path: String, macRoot: String) -> String {
+        var root = macRoot
+        while root.count > 1, root.hasSuffix("/") { root.removeLast() }
+        if !root.isEmpty, path == root { return "" }
+        if !root.isEmpty, path.hasPrefix(root + "/") {
+            return String(path.dropFirst(root.count + 1))
+        }
+        return (path as NSString).lastPathComponent
     }
 }

@@ -137,7 +137,7 @@ UPDATE_ENTRY = (
 )
 JOURNAL_ENTRY = "INSERT INTO journal(op, eid, pid, name, dir) VALUES (?, ?, ?, ?, ?)"
 
-FILTER_RE = re.compile(r"^(ext|is):(.*)$", re.IGNORECASE)
+FILTER_RE = re.compile(r"^(ext|is|in):(.*)$", re.IGNORECASE)
 
 # ------------------------------------------------------------------ utils ---
 
@@ -570,16 +570,41 @@ class Store:
 # --------------------------------------------------------------- searching ---
 
 
-def parse_query(query: str) -> tuple[list[tuple[str, bool, bool]], str | None, int | None]:
+def normalize_scope(value: str) -> str | None:
+    """`in:` takes a directory fragment; absolute paths are made relative so
+    either the server path or the client path can be pasted."""
+    text = value.replace("\\", "/").lower()
+    for prefix in (SERVER_ROOT, MAC_PREFIX):
+        prefix = (prefix or "").rstrip("/").lower()
+        if prefix and text.startswith(prefix + "/"):
+            text = text[len(prefix) + 1 :]
+            break
+    text = "/".join(part for part in text.split("/") if part not in ("", "."))
+    return text or None
+
+
+QUOTED_IN_RE = re.compile(r'in:"([^"]*)"', re.IGNORECASE)
+
+
+def parse_query(
+    query: str,
+) -> tuple[list[tuple[str, bool, bool]], str | None, int | None, str | None]:
     terms: list[tuple[str, bool, bool]] = []
     ext: str | None = None
     kind: int | None = None
+    scope: str | None = None
+    quoted = QUOTED_IN_RE.search(query)
+    if quoted:
+        scope = normalize_scope(quoted.group(1))
+        query = QUOTED_IN_RE.sub(" ", query)
     for token in query.split():
         match = FILTER_RE.match(token)
         if match:
             key, value = match.group(1).lower(), match.group(2).lower()
             if key == "ext":
                 ext = value.lstrip(".")
+            elif key == "in":
+                scope = normalize_scope(value)
             elif value in ("dir", "dirs", "folder"):
                 kind = 1
             elif value in ("file", "files"):
@@ -592,17 +617,21 @@ def parse_query(query: str) -> tuple[list[tuple[str, bool, bool]], str | None, i
         core = core.casefold()
         if core:
             terms.append((core, prefix, suffix))
-    return terms, ext, kind
+    return terms, ext, kind, scope
 
 
 def build_conditions(query: str) -> tuple[list[str], list]:
     """Each term picks the cheapest index: trigram for >=3 chars, the
     character index for short non-ASCII (CJK) terms, LIKE for anchored or
     very short ASCII terms."""
-    terms, ext, kind = parse_query(query)
+    terms, ext, kind, scope = parse_query(query)
 
     filters: list[str] = []
     filter_args: list = []
+    if scope:
+        # LIKE is case-sensitive here (PRAGMA above), so compare lowercased
+        filters.append("lower(e.parent) LIKE ? ESCAPE '\\'")
+        filter_args.append("%" + escape_like(scope) + "%")
     if kind is not None:
         filters.append("e.is_dir = ?")
         filter_args.append(kind)

@@ -74,6 +74,8 @@ final class Replica {
         var terms: [Term] = []
         var ext: String?
         var dirsOnly: Bool?
+        /// `in:<fragment>`: lowercase bytes of a directory path fragment.
+        var scope: [UInt8]?
     }
 
     private(set) var generation = ""
@@ -88,6 +90,12 @@ final class Replica {
     private var denseSlots: [UInt32] = []
     private var dirty = true
     private var rowCache: [UInt32: RowDescriptor] = [:]
+
+    // children adjacency, built on first scoped query
+    private var childrenStart: [Int32] = []
+    private var childrenIds: [UInt32] = []
+    private var childrenStale = true
+    private var scopeCache: (key: String, mask: [UInt64])?
 
     // MARK: snapshot
 
@@ -288,6 +296,8 @@ final class Replica {
         count = slotsInOrder.count
         dirty = false
         rowCache.removeAll(keepingCapacity: true)
+        childrenStale = true
+        scopeCache = nil
     }
 
     // MARK: search
@@ -295,14 +305,17 @@ final class Replica {
     func search(_ text: String, limit: Int) -> [UInt32] {
         if dirty { compact() }
         let parsed = Replica.parse(text)
-        guard !parsed.terms.isEmpty || parsed.ext != nil || parsed.dirsOnly != nil else {
+        guard !parsed.terms.isEmpty || parsed.ext != nil || parsed.dirsOnly != nil
+            || parsed.scope != nil
+        else {
             return []
         }
         let cap = limit > 0 ? limit : Int.max
         var hits: [UInt32] = []
         hits.reserveCapacity(min(cap, 4096))
 
-        if parsed.terms.count == 1, parsed.ext == nil, parsed.dirsOnly == nil,
+        if parsed.scope == nil, parsed.terms.count == 1, parsed.ext == nil,
+           parsed.dirsOnly == nil,
            !parsed.terms[0].prefix, !parsed.terms[0].suffix {
             let needle = parsed.terms[0].bytes
             lcArena.withUnsafeBytes { raw in
@@ -329,11 +342,13 @@ final class Replica {
         let extensionBytes = parsed.ext.map { Array($0.utf8) }
         let dirsOnly = parsed.dirsOnly
         let terms = parsed.terms
+        let scope = parsed.scope.map { scopeBits($0) }
         lcArena.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             for index in 0..<denseSlots.count {
                 let slot = Int(denseSlots[index])
                 if let dirsOnly, slots[slot].isDir != dirsOnly { continue }
+                if let scope, !Replica.isSet(scope, Int(slots[slot].parent)) { continue }
                 let start = base + Int(denseOffsets[index])
                 let length = Int(denseOffsets[index + 1] - denseOffsets[index])
                 if let extensionBytes,
@@ -368,6 +383,113 @@ final class Replica {
         }
     }
 
+    // MARK: scope
+
+    /// `in:` value → a lowercase, slash-separated fragment. Absolute paths are
+    /// made relative, so either the server or the client path can be pasted.
+    static func normalizeScope(_ value: String) -> String? {
+        var text = value.replacingOccurrences(of: "\\", with: "/").lowercased()
+        for prefix in [Settings.shared.serverRoot, Settings.shared.macRoot] {
+            var root = prefix.lowercased()
+            while root.hasSuffix("/") { root.removeLast() }
+            if !root.isEmpty, text.hasPrefix(root + "/") {
+                text = String(text.dropFirst(root.count + 1))
+                break
+            }
+        }
+        let parts = text.split(separator: "/").filter { $0 != "." }
+        let joined = parts.joined(separator: "/")
+        return joined.isEmpty ? nil : joined
+    }
+
+    /// One bit per slot: set when that directory's path contains the fragment.
+    /// Files are matched through their parent, so only directories need a bit.
+    private func scopeBits(_ needle: [UInt8]) -> [UInt64] {
+        let key = String(decoding: needle, as: UTF8.self) + "#" + String(seq) + generation
+        if let cached = scopeCache, cached.key == key { return cached.mask }
+        if childrenStale { buildChildren() }
+
+        var mask = [UInt64](repeating: 0, count: (slots.count + 63) / 64)
+        var macRoot = Settings.shared.macRoot.lowercased()
+        while macRoot.hasSuffix("/") { macRoot.removeLast() }
+        let prefix = Array(macRoot.utf8)
+
+        // Entries with parent 0 live directly under the mount point, which is
+        // exactly how describe() builds their paths.
+        for start in 1..<slots.count
+        where slots[start].isLive && slots[start].isDir && slots[start].parent == 0 {
+            var buffer = prefix
+            var stack: [(slot: UInt32, end: Int)] = [(UInt32(start), prefix.count)]
+            while let item = stack.popLast() {
+                buffer.removeSubrange(min(item.end, buffer.count)..<buffer.count)
+                let index = Int(item.slot)
+                buffer.append(0x2F)
+                let nameStart = Int(slots[index].lcStart)
+                buffer.append(contentsOf: lcArena[nameStart..<nameStart + Int(slots[index].lcLen)])
+                let inherited = Replica.isSet(mask, Int(slots[index].parent))
+                if inherited || Replica.contains(buffer, needle) {
+                    Replica.set(&mask, index)
+                }
+                for child in childRange(item.slot) where slots[Int(childrenIds[child])].isDir {
+                    stack.append((childrenIds[child], buffer.count))
+                }
+            }
+        }
+
+        scopeCache = (key, mask)
+        return mask
+    }
+
+    private static func contains(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+        guard !needle.isEmpty, haystack.count >= needle.count else { return false }
+        return haystack.withUnsafeBufferPointer { h in
+            needle.withUnsafeBufferPointer { n in
+                guard let hb = h.baseAddress, let nb = n.baseAddress else { return false }
+                return memmem(hb, h.count, nb, n.count) != nil
+            }
+        }
+    }
+
+    private static func isSet(_ mask: [UInt64], _ index: Int) -> Bool {
+        let word = index / 64
+        guard index >= 0, word < mask.count else { return false }
+        return mask[word] & (1 << UInt64(index % 64)) != 0
+    }
+
+    private static func set(_ mask: inout [UInt64], _ index: Int) {
+        let word = index / 64
+        guard index >= 0, word < mask.count else { return }
+        mask[word] |= (1 << UInt64(index % 64))
+    }
+
+    // MARK: adjacency
+
+    private func buildChildren() {
+        childrenStart = [Int32](repeating: 0, count: slots.count + 1)
+        var total = 0
+        for index in 1..<slots.count where slots[index].isLive {
+            childrenStart[Int(slots[index].parent) + 1] += 1
+            total += 1
+        }
+        for index in 1..<childrenStart.count {
+            childrenStart[index] += childrenStart[index - 1]
+        }
+        childrenIds = [UInt32](repeating: 0, count: total)
+        var cursor = childrenStart
+        for index in 1..<slots.count where slots[index].isLive {
+            let parent = Int(slots[index].parent)
+            childrenIds[Int(cursor[parent])] = UInt32(index)
+            cursor[parent] += 1
+        }
+        childrenStale = false
+    }
+
+    private func childRange(_ slot: UInt32) -> Range<Int> {
+        let base = Int(slot)
+        guard base + 1 < childrenStart.count else { return 0..<0 }
+        return Int(childrenStart[base])..<Int(childrenStart[base + 1])
+    }
+
     private static func hasExtension(
         _ start: UnsafeRawPointer, _ length: Int, _ wanted: [UInt8]
     ) -> Bool {
@@ -386,7 +508,14 @@ final class Replica {
 
     static func parse(_ text: String) -> ParsedQuery {
         var parsed = ParsedQuery()
-        for token in text.split(whereSeparator: { $0.isWhitespace }) {
+        var body = text
+        if let quoted = quotedScope(in: text) {
+            if let scope = Replica.normalizeScope(quoted.inner) {
+                parsed.scope = Array(scope.utf8)
+            }
+            body.removeSubrange(quoted.outer)
+        }
+        for token in body.split(whereSeparator: { $0.isWhitespace }) {
             var word = String(token)
             if let colon = word.firstIndex(of: ":") {
                 let key = word[word.startIndex..<colon].lowercased()
@@ -406,6 +535,12 @@ final class Replica {
                         continue
                     }
                 }
+                if key == "in" {
+                    if let scope = Replica.normalizeScope(value) {
+                        parsed.scope = Array(scope.utf8)
+                    }
+                    continue
+                }
             }
             var prefix = false
             var suffix = false
@@ -423,6 +558,23 @@ final class Replica {
             }
         }
         return parsed
+    }
+
+    /// `in:"My Folder/2024"` — the quoted form survives spaces in folder names.
+    private static func quotedScope(
+        in text: String
+    ) -> (outer: Range<String.Index>, inner: String)? {
+        var searchFrom = text.startIndex
+        while let open = text.range(
+            of: "in:\"", options: .caseInsensitive, range: searchFrom..<text.endIndex
+        ) {
+            let contentStart = open.upperBound
+            if let close = text[contentStart...].firstIndex(of: "\"") {
+                return (open.lowerBound..<text.index(after: close), String(text[contentStart..<close]))
+            }
+            searchFrom = open.upperBound
+        }
+        return nil
     }
 
     // MARK: rows
