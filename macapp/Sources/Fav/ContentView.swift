@@ -108,12 +108,13 @@ struct ContentView: View {
             }
             .focusable()
             .focused($focus, equals: .results)
-            .onKeyPress(.downArrow) {
-                model.moveSelection(1)
+            .onKeyPress(keys: [.downArrow, .upArrow], phases: .down) { press in
+                let step = press.key == .downArrow ? 1 : -1
+                model.moveSelection(step, extend: press.modifiers.contains(.shift))
                 return .handled
             }
-            .onKeyPress(.upArrow) {
-                model.moveSelection(-1)
+            .onKeyPress(.space) {
+                model.previewSelection()
                 return .handled
             }
             .onKeyPress(.return) {
@@ -165,31 +166,75 @@ struct ContentView: View {
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                model.selection == row.slot
+                model.isSelected(row.slot)
                     ? Color.accentColor.opacity(0.18) : Color.clear
             )
             .overlay(alignment: .bottom) {
                 Divider().opacity(0.35)
             }
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) { model.open(row) }
-            .onTapGesture { model.select(index: index) }
+            .onTapGesture(count: 2) {
+                focus = .results
+                model.select(index: index)
+                model.open(row)
+            }
+            .onTapGesture {
+                focus = .results
+                if NSEvent.modifierFlags.contains(.shift) {
+                    model.extend(to: index)
+                } else if NSEvent.modifierFlags.contains(.command) {
+                    model.toggle(index: index)
+                } else {
+                    model.select(index: index)
+                }
+            }
             .contextMenu {
-                Button("Open") { model.open(row) }
-                Button("Reveal in Finder") { model.reveal(row) }
+                Button("Open") {
+                    model.prepareContextMenu(row: row, index: index)
+                    model.open(row)
+                }
+                Button("Quick Look") {
+                    model.prepareContextMenu(row: row, index: index)
+                    model.previewSelection()
+                }
+                Button("Reveal in Finder") {
+                    model.prepareContextMenu(row: row, index: index)
+                    model.reveal(row)
+                }
                 Divider()
-                Button("Copy Path") { model.copyPath(row) }
+                Button("Copy") {
+                    model.prepareContextMenu(row: row, index: index)
+                    model.copySelection(cut: false)
+                }
+                Button("Cut") {
+                    model.prepareContextMenu(row: row, index: index)
+                    model.copySelection(cut: true)
+                }
+                Button(row.isDir ? "Paste Into Folder" : "Paste Into Enclosing Folder") {
+                    model.prepareContextMenu(row: row, index: index)
+                    model.paste()
+                }
+                Divider()
+                Button("Copy Path") {
+                    model.prepareContextMenu(row: row, index: index)
+                    model.copyPath(row)
+                }
             }
         }
     }
 
     private var statusBar: some View {
         HStack(spacing: 8) {
-            Text(model.status.isEmpty ? "Type to search · double-click to open" : model.status)
+            Text(model.status.isEmpty ? "Type to search · space previews · ⌘C copies" : model.status)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 0)
+            if model.selected.count > 1 {
+                Text("\(model.selected.count) selected")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
             Text("⌥⌘Space")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.tertiary)

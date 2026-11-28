@@ -138,7 +138,7 @@ authentication — see **Exposure** below.
 ## macOS app (Fav)
 
 Native SwiftUI/AppKit app that runs as a **normal Mac app** — Dock icon, standard
-menu bar (Fav / Edit / Window), a normal resizable window with traffic lights, and
+menu bar (Fav / File / Edit / Window), a normal resizable window with traffic lights, and
 ⌥⌘Space from anywhere. Closing the window hides it and keeps the app (and the
 hotkey) alive; clicking the Dock icon reopens it.
 
@@ -185,6 +185,34 @@ The fingerprint is the value the server logs at startup; with it the
 self-signed certificate needs no keychain install, and a wrong pin fails the
 connection instead of silently trusting it. Leave the fingerprint empty to fall
 back to normal system trust.
+
+### Result list: copy, cut, paste, Quick Look
+
+The list behaves like a Finder window:
+
+| Key | Action |
+| --- | --- |
+| `⌘C` | puts the selected **files** on the pasteboard (real file URLs), so `⌘V` in Finder or any other app pastes copies |
+| `⌘X` | the same, and remembers the selection as cut |
+| `⌘V` | with a folder result selected, moves what was cut into it; otherwise copies whatever the pasteboard holds (a file result pastes into its own folder) |
+| `Space` | Quick Look; `Space` again or `Esc` closes it, `↑`/`↓` step through the selection |
+| `⌘Y` | Quick Look from the menu |
+| `⌘A` | select every match |
+| `⌘O` / `⇧⌘R` / `⌥⌘C` | open / reveal in Finder / copy path |
+
+Multi-select works with `⌘`-click, `⇧`-click, `⇧↑`/`⇧↓`, and the status bar
+shows how many rows are selected. `⌘C` needs the share mounted at the configured
+Mac root — when it is not, the paths are copied as text instead and the status
+bar says so.
+
+Two caveats worth knowing:
+
+- **Cut is only a move inside Fav.** macOS has no public "this pasteboard entry
+  is a cut, move it" flavour, so a cross-app paste in Finder always copies. `⌘X`
+  then `⌘V` in Fav itself does move (a rename on the share, so it is instant).
+- **Quick Look reads the real file** through the SMB mount, exactly like Finder
+  would, so a share that is not mounted gets a status-bar message instead of a
+  preview.
 
 ### No result limit, and why it is instant
 

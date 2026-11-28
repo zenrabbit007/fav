@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Quartz
 import SwiftUI
 
 @MainActor
@@ -52,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if CommandLine.arguments.contains("--copytest")
             || CommandLine.arguments.contains("--keytest")
+            || CommandLine.arguments.contains("--resulttest")
             || CommandLine.arguments.contains("--pacetest") { showWindow() }
         model.start()
         refreshHealth()
@@ -108,6 +110,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     exit(1)
                 case .none:
                     exit(2)
+                }
+            }
+        }
+
+        if CommandLine.arguments.contains("--resulttest") {
+            // a timer (not a dispatch block) so nested run loops keep draining the main queue
+            Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    switch self?.runResultTest() {
+                    case .some(true):
+                        favLog("resulttest: PASS")
+                        exit(0)
+                    case .some(false):
+                        favLog("resulttest: FAIL")
+                        exit(1)
+                    case .none:
+                        exit(2)
+                    }
                 }
             }
         }
@@ -207,6 +227,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         appItem.submenu = appMenu
 
+        let fileItem = NSMenuItem()
+        mainMenu.addItem(fileItem)
+        let fileMenu = NSMenu(title: "File")
+        let openItem = NSMenuItem(
+            title: "Open", action: #selector(openSelection(_:)), keyEquivalent: "o"
+        )
+        openItem.target = self
+        fileMenu.addItem(openItem)
+        let previewItem = NSMenuItem(
+            title: "Quick Look", action: #selector(togglePreview(_:)), keyEquivalent: "y"
+        )
+        previewItem.target = self
+        fileMenu.addItem(previewItem)
+        let revealItem = NSMenuItem(
+            title: "Reveal in Finder", action: #selector(revealSelection(_:)), keyEquivalent: "r"
+        )
+        revealItem.keyEquivalentModifierMask = [.command, .shift]
+        revealItem.target = self
+        fileMenu.addItem(revealItem)
+        let copyPathItem = NSMenuItem(
+            title: "Copy Path", action: #selector(copyPathSelection(_:)), keyEquivalent: "c"
+        )
+        copyPathItem.keyEquivalentModifierMask = [.command, .option]
+        copyPathItem.target = self
+        fileMenu.addItem(copyPathItem)
+        fileItem.submenu = fileMenu
+
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
@@ -256,6 +303,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings.host = host
             favLog("first run: adopted host \(host) from \(settings.sharePath)")
         }
+    }
+
+    // MARK: - result actions
+
+    @objc private func openSelection(_ sender: Any?) {
+        model.openSelectedOrFirst()
+    }
+
+    @objc private func revealSelection(_ sender: Any?) {
+        guard let row = model.selectedRow() else { return }
+        model.reveal(row)
+    }
+
+    @objc private func copyPathSelection(_ sender: Any?) {
+        guard let row = model.selectedRow() else { return }
+        model.copyPath(row)
+    }
+
+    @objc private func togglePreview(_ sender: Any?) {
+        model.previewSelection()
+    }
+
+    /// The standard Edit menu actions land here when no text field claims them,
+    /// which is exactly when the result list has focus.
+    @objc func copy(_ sender: Any?) {
+        if !model.copySelection(cut: false) { NSSound.beep() }
+    }
+
+    @objc func cut(_ sender: Any?) {
+        if !model.copySelection(cut: true) { NSSound.beep() }
+    }
+
+    @objc func paste(_ sender: Any?) {
+        model.paste()
+    }
+
+    @objc func selectAll(_ sender: Any?) {
+        model.selectAll()
     }
 
     // MARK: - copy/paste self test
@@ -322,6 +407,156 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && editor.string.contains("PASTED-TEXT")
     }
 
+    // MARK: - result list self test
+
+    /// Exercises the Finder-style result list actions against the live share:
+    /// multi-selection, ⌘C, space preview, ⌘V copy and ⌘X/⌘V move.
+    private func runResultTest() -> Bool? {
+        showWindow()
+        let deadline = Date().addingTimeInterval(6)
+        while !(NSApp.isActive && window.isKeyWindow) && Date() < deadline {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        guard NSApp.isActive, window.isKeyWindow, let menu = NSApp.mainMenu else {
+            favLog("resulttest: SKIP - could not take focus")
+            return nil
+        }
+
+        func wait(_ seconds: TimeInterval) {
+            RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+        }
+        func path(_ base: String, _ name: String) -> String {
+            (base as NSString).appendingPathComponent(name)
+        }
+
+        let stamp = ".fav-resulttest-\(getpid())"
+        let scratch = path(Settings.shared.macRoot, stamp)
+        let destination = path(scratch, "\(stamp)-dest")
+        try? FileManager.default.removeItem(atPath: scratch)
+        defer { try? FileManager.default.removeItem(atPath: scratch) }
+        // the watcher only picks up a directory once it has been indexed, so the
+        // tree is grown one step at a time instead of in a single burst
+        guard (try? FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)) != nil
+        else {
+            favLog("resulttest: cannot create \(scratch)")
+            return false
+        }
+        wait(1.0)
+        guard
+            (try? FileManager.default.createDirectory(
+                atPath: destination, withIntermediateDirectories: true)) != nil
+        else {
+            favLog("resulttest: cannot create \(destination)")
+            return false
+        }
+        wait(0.5)
+        let sources = ["a", "b"].map { path(scratch, "\(stamp)-\($0).txt") }
+        for (index, file) in sources.enumerated() {
+            try? "item \(index)".write(toFile: file, atomically: true, encoding: .utf8)
+        }
+
+        func index(of file: String) -> Int? {
+            for position in 0..<model.hits.count where model.row(at: position)?.path == file {
+                return position
+            }
+            return nil
+        }
+
+        // the share index has to see the scratch files before they can be selected
+        model.query = stamp
+        var indexed = false
+        for attempt in 0..<24 {
+            wait(0.7)
+            if index(of: sources[0]) != nil, index(of: sources[1]) != nil,
+               index(of: destination) != nil {
+                indexed = true
+                break
+            }
+            if attempt % 6 == 5 {
+                favLog(
+                    "resulttest: waiting t=\(attempt) hits=\(model.hits.count) "
+                        + "entries=\(Library.shared.entries) status=\(model.status)"
+                )
+            }
+        }
+        guard indexed else {
+            favLog("resulttest: scratch tree never reached the index (hits=\(model.hits.count))")
+            return false
+        }
+
+        // focus leaves the search field on the first ↓, the second extends the selection
+        NotificationCenter.default.post(name: .favFocusSearch, object: nil)
+        wait(0.2)
+        sendKey(125, NSDownArrowFunctionKey)
+        wait(0.2)
+        guard let firstFile = index(of: sources[0]) else { return false }
+        model.select(index: firstFile)
+        sendKey(125, NSDownArrowFunctionKey, modifiers: .shift)
+        wait(0.2)
+        let extended = model.selected.count
+
+        NSPasteboard.general.clearContents()
+        let copyHandled = sendCommand("c", to: menu, window: window)
+        wait(0.4)
+        let fileURLs =
+            NSPasteboard.general.readObjects(
+                forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]
+            ) as? [URL] ?? []
+        let types = NSPasteboard.general.types?.map(\.rawValue) ?? []
+
+        sendKey(49, 32)  // space
+        wait(0.8)
+        let previewOpened = PreviewPanel.shared.isVisible
+        var previewClosed = false
+        if let event = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+            characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49
+        ) {
+            let handled = PreviewPanel.shared.previewPanel(QLPreviewPanel.shared(), handle: event)
+            wait(0.4)
+            previewClosed = handled && !PreviewPanel.shared.isVisible
+        }
+        window.makeKeyAndOrderFront(nil)
+        wait(0.3)
+
+        // ⌘V with a folder selected copies the pasteboard files into it
+        guard let folderIndex = index(of: destination) else { return false }
+        model.select(index: folderIndex)
+        let pasteHandled = sendCommand("v", to: menu, window: window)
+        wait(3.0)
+        let copiedNames = sources.map { path(destination, ($0 as NSString).lastPathComponent) }
+        let copied = copiedNames.allSatisfy { FileManager.default.fileExists(atPath: $0) }
+        for file in copiedNames { try? FileManager.default.removeItem(atPath: file) }
+        wait(0.3)
+
+        // ⌘X then ⌘V moves instead of copies
+        guard let sourceA = index(of: sources[0]), let sourceB = index(of: sources[1]),
+              let destinationIndex = index(of: destination) else { return false }
+        model.select(index: sourceA)
+        model.toggle(index: sourceB)
+        let cutHandled = sendCommand("x", to: menu, window: window)
+        wait(0.3)
+        model.select(index: destinationIndex)
+        let moveHandled = sendCommand("v", to: menu, window: window)
+        wait(3.0)
+        let moved = copiedNames.allSatisfy { FileManager.default.fileExists(atPath: $0) }
+        let originalsGone = sources.allSatisfy { !FileManager.default.fileExists(atPath: $0) }
+
+        favLog(
+            "resulttest: extended=\(extended) copy=\(copyHandled) urls=\(fileURLs.count) "
+                + "types=\(types) preview=\(previewOpened)/\(previewClosed) "
+                + "paste=\(pasteHandled) copied=\(copied) cut=\(cutHandled) "
+                + "move=\(moveHandled) moved=\(moved) originalsGone=\(originalsGone) "
+                + "status=\(model.status)"
+        )
+        return extended == 2 && copyHandled && fileURLs.count == 2
+            && types.contains("public.file-url") && previewOpened && previewClosed
+            && pasteHandled && copied && cutHandled && moveHandled && moved && originalsGone
+    }
+
     // MARK: - pacing self test
 
     private func runPaceTest() -> Bool {
@@ -356,12 +591,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - keyboard self test
 
-    private func sendKey(_ keyCode: UInt16, _ scalar: Int) {
+    private func sendKey(_ keyCode: UInt16, _ scalar: Int, modifiers: NSEvent.ModifierFlags = []) {
         guard let scalarValue = UnicodeScalar(scalar),
               let event = NSEvent.keyEvent(
                   with: .keyDown,
                   location: .zero,
-                  modifierFlags: [],
+                  modifierFlags: modifiers,
                   timestamp: ProcessInfo.processInfo.systemUptime,
                   windowNumber: window.windowNumber,
                   context: nil,
@@ -413,7 +648,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hosting = NSHostingView(
             rootView: ContentView(model: model, onClose: { [weak self] in self?.hideWindow() })
         )
-        let window = NSWindow(
+        let window = PreviewWindow(
             contentRect: NSRect(x: 0, y: 0, width: 760, height: 440),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -436,6 +671,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func hideWindow() {
+        PreviewPanel.shared.close()
         window.orderOut(nil)
         updatePace()
     }
