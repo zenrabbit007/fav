@@ -204,15 +204,15 @@ struct ContentView: View {
                 Divider()
                 Button("Copy") {
                     model.prepareContextMenu(row: row, index: index)
-                    model.copySelection(cut: false)
-                }
-                Button("Cut") {
-                    model.prepareContextMenu(row: row, index: index)
-                    model.copySelection(cut: true)
+                    model.copySelection()
                 }
                 Button(row.isDir ? "Paste Into Folder" : "Paste Into Enclosing Folder") {
                     model.prepareContextMenu(row: row, index: index)
-                    model.paste()
+                    model.paste(moving: false)
+                }
+                Button(row.isDir ? "Move Into Folder" : "Move Into Enclosing Folder") {
+                    model.prepareContextMenu(row: row, index: index)
+                    model.paste(moving: true)
                 }
                 Divider()
                 Button("Copy Path") {

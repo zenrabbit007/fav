@@ -35,10 +35,6 @@ final class SearchModel: ObservableObject {
     private var debounce: DispatchWorkItem?
     private var revision = 0
     private var rowCache: [UInt32: RowDescriptor] = [:]
-    /// Files put on the pasteboard by ⌘X, plus the pasteboard revision that made
-    /// them "cut" — a later copy from anywhere else invalidates the move.
-    private var cutSources: Set<String>?
-    private var cutChangeCount = -1
 
     init() {
         Library.shared.onReady = { [weak self] in
@@ -244,7 +240,7 @@ final class SearchModel: ObservableObject {
     /// Puts real file URLs on the pasteboard, so ⌘V in Finder (or any other app)
     /// pastes the files themselves rather than a path string.
     @discardableResult
-    func copySelection(cut: Bool) -> Bool {
+    func copySelection() -> Bool {
         let rows = selectedRows()
         guard !rows.isEmpty else { return false }
         let pasteboard = NSPasteboard.general
@@ -260,30 +256,21 @@ final class SearchModel: ObservableObject {
 
         guard !local.isEmpty else {
             pasteboard.setString(rows.map(\.path).joined(separator: "\n"), forType: .string)
-            cutSources = nil
             status =
                 "Share not mounted — copied \(rows.count == 1 ? "the path" : "\(rows.count) paths") instead"
             return true
         }
 
         pasteboard.writeObjects(local.map { URL(fileURLWithPath: $0.path) as NSURL })
-        let noun = "\(local.count) item\(local.count == 1 ? "" : "s")"
-        if cut {
-            cutSources = Set(local.map(\.path))
-            cutChangeCount = pasteboard.changeCount
-            status = "Cut \(noun) · ⌘V with a folder selected to move"
-        } else {
-            cutSources = nil
-            status = "Copied \(noun) · ⌘V in Finder to paste"
-        }
+        status = "Copied \(local.count) item\(local.count == 1 ? "" : "s")"
         return true
     }
 
-    /// ⌘V: moves what was cut into the selected folder, otherwise copies whatever
-    /// the pasteboard holds. A file row pastes into its own folder, like Finder.
-    func paste() {
+    /// ⌘V copies the pasted files into the selected folder, ⌥⌘V moves them there
+    /// — the same pair Finder offers (Edit ▸ Paste / Move Item Here). A file row
+    /// pastes into its own folder.
+    func paste(moving: Bool) {
         let pasteboard = NSPasteboard.general
-        let moving = cutSources != nil && pasteboard.changeCount == cutChangeCount
         let urls =
             pasteboard.readObjects(
                 forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]
@@ -294,7 +281,7 @@ final class SearchModel: ObservableObject {
             return
         }
         guard let row = selectedRow() else {
-            status = "Select a folder to paste into"
+            status = moving ? "Select a folder to move into" : "Select a folder to paste into"
             return
         }
 
@@ -309,7 +296,6 @@ final class SearchModel: ObservableObject {
             status = "Cannot paste a folder into itself"
             return
         }
-        if moving { cutSources = nil }
         transfer(urls, into: folder, label: row.folder, moving: moving)
     }
 

@@ -263,6 +263,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let moveItem = NSMenuItem(
+            title: "Move Item Here", action: #selector(pasteAndMove(_:)), keyEquivalent: "v"
+        )
+        moveItem.keyEquivalentModifierMask = [.command, .option]
+        moveItem.target = self
+        editMenu.addItem(moveItem)
         editMenu.addItem(
             withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"
         )
@@ -326,17 +332,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The standard Edit menu actions land here when no text field claims them,
-    /// which is exactly when the result list has focus.
+    /// which is exactly when the result list has focus. Copy/paste/move follow
+    /// the Finder: there is no file "cut", ⌥⌘V moves what was copied.
     @objc func copy(_ sender: Any?) {
-        if !model.copySelection(cut: false) { NSSound.beep() }
-    }
-
-    @objc func cut(_ sender: Any?) {
-        if !model.copySelection(cut: true) { NSSound.beep() }
+        if !model.copySelection() { NSSound.beep() }
     }
 
     @objc func paste(_ sender: Any?) {
-        model.paste()
+        model.paste(moving: false)
+    }
+
+    @objc func pasteAndMove(_ sender: Any?) {
+        model.paste(moving: true)
     }
 
     @objc func selectAll(_ sender: Any?) {
@@ -345,11 +352,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - copy/paste self test
 
-    private func sendCommand(_ key: String, to menu: NSMenu, window: NSWindow) -> Bool {
+    private func sendCommand(
+        _ key: String, to menu: NSMenu, window: NSWindow,
+        modifiers: NSEvent.ModifierFlags = .command
+    ) -> Bool {
         guard let event = NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
-            modifierFlags: .command,
+            modifierFlags: modifiers,
             timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: window.windowNumber,
             context: nil,
@@ -410,7 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - result list self test
 
     /// Exercises the Finder-style result list actions against the live share:
-    /// multi-selection, ⌘C, space preview, ⌘V copy and ⌘X/⌘V move.
+    /// multi-selection, ⌘C, space preview, ⌘V copy and ⌥⌘V move.
     private func runResultTest() -> Bool? {
         showWindow()
         let deadline = Date().addingTimeInterval(6)
@@ -532,15 +542,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for file in copiedNames { try? FileManager.default.removeItem(atPath: file) }
         wait(0.3)
 
-        // ⌘X then ⌘V moves instead of copies
+        // ⌘X is not a file cut on macOS; with the list focused it must do nothing
+        NSPasteboard.general.clearContents()
+        let cutHandled = sendCommand("x", to: menu, window: window)
+        wait(0.2)
+        let cutLeftPasteboardEmpty = NSPasteboard.general.types?.isEmpty ?? true
+
+        // ⌘C then ⌥⌘V moves instead of copies, the Finder pair
         guard let sourceA = index(of: sources[0]), let sourceB = index(of: sources[1]),
               let destinationIndex = index(of: destination) else { return false }
         model.select(index: sourceA)
         model.toggle(index: sourceB)
-        let cutHandled = sendCommand("x", to: menu, window: window)
+        let copyAgain = sendCommand("c", to: menu, window: window)
         wait(0.3)
         model.select(index: destinationIndex)
-        let moveHandled = sendCommand("v", to: menu, window: window)
+        let moveHandled = sendCommand("v", to: menu, window: window, modifiers: [.command, .option])
         wait(3.0)
         let moved = copiedNames.allSatisfy { FileManager.default.fileExists(atPath: $0) }
         let originalsGone = sources.allSatisfy { !FileManager.default.fileExists(atPath: $0) }
@@ -548,13 +564,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         favLog(
             "resulttest: extended=\(extended) copy=\(copyHandled) urls=\(fileURLs.count) "
                 + "types=\(types) preview=\(previewOpened)/\(previewClosed) "
-                + "paste=\(pasteHandled) copied=\(copied) cut=\(cutHandled) "
+                + "paste=\(pasteHandled) copied=\(copied) cut=\(cutHandled)/\(cutLeftPasteboardEmpty) "
+                + "copyAgain=\(copyAgain) "
                 + "move=\(moveHandled) moved=\(moved) originalsGone=\(originalsGone) "
                 + "status=\(model.status)"
         )
         return extended == 2 && copyHandled && fileURLs.count == 2
             && types.contains("public.file-url") && previewOpened && previewClosed
-            && pasteHandled && copied && cutHandled && moveHandled && moved && originalsGone
+            && pasteHandled && copied && cutLeftPasteboardEmpty && copyAgain && moveHandled
+            && moved && originalsGone
     }
 
     // MARK: - pacing self test

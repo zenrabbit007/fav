@@ -193,8 +193,8 @@ The list behaves like a Finder window:
 | Key | Action |
 | --- | --- |
 | `⌘C` | puts the selected **files** on the pasteboard (real file URLs), so `⌘V` in Finder or any other app pastes copies |
-| `⌘X` | the same, and remembers the selection as cut |
-| `⌘V` | with a folder result selected, moves what was cut into it; otherwise copies whatever the pasteboard holds (a file result pastes into its own folder) |
+| `⌘V` | copies whatever the pasteboard holds into the selected folder result (a file result pastes into its own folder) |
+| `⌥⌘V` | *Move Item Here* — moves what was copied into the selected folder |
 | `Space` | Quick Look; `Space` again or `Esc` closes it, `↑`/`↓` step through the selection |
 | `⌘Y` | Quick Look from the menu |
 | `⌘A` | select every match |
@@ -207,9 +207,11 @@ bar says so.
 
 Two caveats worth knowing:
 
-- **Cut is only a move inside Fav.** macOS has no public "this pasteboard entry
-  is a cut, move it" flavour, so a cross-app paste in Finder always copies. `⌘X`
-  then `⌘V` in Fav itself does move (a rename on the share, so it is instant).
+- **There is no file "cut"**, exactly like Finder: macOS has no public "this
+  pasteboard entry is a cut, move it" flavour, so moving is `⌘C` then `⌥⌘V`
+  (*Edit ▸ Move Item Here*), which is a rename on the share and therefore
+  instant. A paste in Finder always copies — that is Finder's rule, not Fav's.
+  `⌘X` stays a text-editing shortcut and does nothing in the result list.
 - **Quick Look reads the real file** through the SMB mount, exactly like Finder
   would, so a share that is not mounted gets a status-bar message instead of a
   preview.
