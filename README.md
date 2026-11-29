@@ -176,8 +176,8 @@ move the share to a dedicated key and rotate it.
 
 ```sh
 macapp/install-smbmount.sh                                      # the SMB share already mounted
-macapp/install-smbmount.sh smb://user@fileserver/photos                  # mount point /Volumes/photos
-macapp/install-smbmount.sh smb://user@fileserver/photos /Volumes/media   # explicit mount point
+macapp/install-smbmount.sh smb://user@fileserver/photos         # mount point /Volumes/photos
+macapp/install-smbmount.sh smb://user@fileserver/photos /Volumes/media  # explicit mount point
 ```
 
 With no arguments it adopts whatever SMB share is mounted right now — URL and
@@ -320,7 +320,7 @@ gui/$(id -u) ~/Library/LaunchAgents/com.max.fav.plist` to stop that.
 picker. `Detect from share` reads the volume's remount URL (`smb://user@fileserver/data`)
 to fill host, SMB URL and mount path, then calls `/health` and adopts the
 server's index root — so `/mnt/data` never has to be typed. **Host** takes any
-address that reaches the NAS — a LAN name (`nas`) or IP at home, a VPN hostname
+address that reaches the NAS — a LAN name (`fileserver`), a LAN IP, a VPN hostname
 or MagicDNS name when you are away. ATS exceptions for local networking and
 `*.ts.net` are already in `Info.plist`.
 
@@ -350,7 +350,7 @@ fav -j 'is:dir backup'      # raw JSON (name, path, server_path, dir)
 fav -n 500 report | fzf     # interactive pick
 ```
 
-Environment overrides: `SMBSEARCH_HOST` (nas), `SMBSEARCH_PORT` (8737),
+Environment overrides: `SMBSEARCH_HOST` (fileserver), `SMBSEARCH_PORT` (8737),
 `SMBSEARCH_SCHEME` (https), `SMBSEARCH_CERT` (paths to the NAS certificate for
 `curl --cacert`; the self-signed one is accepted when unset),
 `SMBSEARCH_MAC_ROOT` (`/Volumes/data`), `SMBSEARCH_SHARE` (`smb://user@fileserver/data`),

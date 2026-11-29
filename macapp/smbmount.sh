@@ -11,12 +11,18 @@
 # (read by /usr/bin/security, which is already trusted) and is handed to
 # Finder in the URL, so the mount never stops to ask for it.
 #
-# usage: smbmount.sh [share-url] [mount-point]
+# usage: smbmount.sh <share-url> <mount-point>
+#        (both are passed by the agent; see install-smbmount.sh)
 
 set -u
 
-SHARE="${1:-smb://user@fileserver/data}"
-MOUNT="${2:-/Volumes/data}"
+if [ "$#" -lt 2 ]; then
+    echo "usage: smbmount.sh <smb://user@host/share> <mount-point>" >&2
+    exit 2
+fi
+
+SHARE="$1"
+MOUNT="$2"
 
 REST="${SHARE#smb://}"
 AUTHORITY="${REST%%/*}"

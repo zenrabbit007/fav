@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-: "${SMBSEARCH_HOST:=fileserver}"
+: "${SMBSEARCH_HOST:?set SMBSEARCH_HOST to the server address}"
 : "${SMBSEARCH_PORT:=8737}"
 : "${SMBSEARCH_SCHEME:=https}"
 : "${SMBSEARCH_CERT:=}"

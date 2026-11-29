@@ -3,7 +3,7 @@
 #
 # usage: install-smbmount.sh [share-url] [mount-point]
 #        install-smbmount.sh                       # the SMB share already mounted
-#        install-smbmount.sh smb://user@fileserver/data     # mount point defaults to /Volumes/<share>
+#        install-smbmount.sh smb://user@host/share  # mount point defaults to /Volumes/<share>
 #
 # Run it in Terminal on the Mac itself: the agent is a launchd user agent, so
 # it needs a GUI login session.
