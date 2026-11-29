@@ -164,8 +164,15 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.max.fav.plist
 macOS ejects an SMB mount when its TCP session dies — Wi-Fi drop, sleep, NAS
 reboot — and nothing remounts it. `com.max.smbmount` closes that gap: every
 minute it checks a mount is present, probes port 445 first (so a laptop off the
-LAN never shows a Finder alert), and remounts through Finder, which reuses the
-password already saved in your login Keychain — no prompt, no secret on disk.
+LAN never shows a Finder alert), and remounts through Finder.
+
+Credentials are the fiddly part: Finder's own Keychain lookup is what pops the
+"enter your password" dialog after a drop, and `mount_smbfs -N` does not read
+the Keychain at all (it only reuses a session that is still alive). So the
+script reads the saved password with `security` — already trusted, so no
+prompt — and hands it to Finder in the URL. No prompt, nothing written to disk.
+The password is in the `open` argument for a few milliseconds; if that matters,
+move the share to a dedicated key and rotate it.
 
 ```sh
 SUP="$HOME/Library/Application Support/Fav"
@@ -178,7 +185,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.max.smbmount.plist
 
 The share URL and mount point are the script's last two arguments in the plist.
 It writes `/tmp/smbmount.log` only when it acts, and refuses to mount over a
-non-empty directory. Remounting goes through Finder, so a Finder window may
+non-empty directory. If no Keychain password is found it logs and gives up
+rather than prompting. Remounting goes through Finder, so a Finder window may
 appear when it reconnects; it is silent otherwise.
 
 The alternatives are `autofs` (`/etc/auto_master`, root-only, plaintext password

@@ -7,23 +7,30 @@
 # already mounted or the server is unreachable, so a laptop off the LAN never
 # throws a Finder alert.
 #
+# The password comes from the login Keychain item Finder saved for the server
+# (read by /usr/bin/security, which is already trusted) and is handed to
+# Finder in the URL, so the mount never stops to ask for it.
+#
 # usage: smbmount.sh [share-url] [mount-point]
 
 set -u
 
 SHARE="${1:-smb://user@fileserver/data}"
 MOUNT="${2:-/Volumes/data}"
-URL="//${SHARE#smb://}"
-SERVER="$(printf '%s' "$SHARE" | sed -E 's#^smb://([^@/]*@)?##; s#/.*$##')"
+
+REST="${SHARE#smb://}"
+AUTHORITY="${REST%%/*}"
+VOLUME="/${REST#*/}"
+case "$AUTHORITY" in
+    *@*) ACCOUNT="${AUTHORITY%%@*}"; HOST="${AUTHORITY#*@}" ;;
+    *)   ACCOUNT="";                  HOST="$AUTHORITY" ;;
+esac
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
 
-mounted() { mount | grep -qF "$URL on "; }
+# Any live session of this share counts, wherever macOS happened to mount it.
+if mount | grep -Eq "//[^ ]*@?${HOST}${VOLUME} on "; then exit 0; fi
 
-mounted && exit 0
-
-# Something is already mounted at the path (a second session of the same
-# share, or another volume): leave it alone.
 if mount | grep -qF " on ${MOUNT} ("; then
     log "another volume is mounted at ${MOUNT}; skipping"
     exit 0
@@ -37,15 +44,37 @@ fi
 
 # Finder shows "There was a problem connecting" for every attempt against a
 # dead server, so check the SMB port first.
-/usr/bin/nc -z -G 2 "$SERVER" 445 >/dev/null 2>&1 || exit 0
+/usr/bin/nc -z -G 2 "$HOST" 445 >/dev/null 2>&1 || exit 0
+
+PASS=""
+if [ -n "$ACCOUNT" ]; then
+    PASS="$(/usr/bin/security find-internet-password -s "$HOST" -a "$ACCOUNT" -w 2>/dev/null | tr -d '\n')"
+fi
+[ -n "$PASS" ] || PASS="$(/usr/bin/security find-internet-password -s "$HOST" -w 2>/dev/null | tr -d '\n')"
+if [ -z "$PASS" ]; then
+    log "no Keychain password for ${HOST}; cannot mount without prompting"
+    exit 0
+fi
+# Percent-encode the characters that would break the URL.
+ENCODED="$(printf '%s' "$PASS" \
+    | sed -e 's/%/%25/g' -e 's/@/%40/g' -e 's/:/%3A/g' -e 's/\//%2F/g' \
+          -e 's/?/%3F/g' -e 's/#/%23/g' -e 's/&/%26/g' -e 's/+/%2B/g' -e 's/ /%20/g')"
+
+AUTH=""
+[ -n "$ACCOUNT" ] && AUTH="${ACCOUNT}:${ENCODED}@"
 
 log "mounting $SHARE"
-/usr/bin/open -g "$SHARE" || { log "open failed"; exit 0; }
+/usr/bin/open -g "smb://${AUTH}${HOST}${VOLUME}" || { log "open failed"; exit 0; }
 
 i=0
 while [ "$i" -lt 20 ]; do
-    mounted && { log "mounted"; exit 0; }
+    if mount | grep -qF " on ${MOUNT} "; then log "mounted at ${MOUNT}"; exit 0; fi
     sleep 0.5
     i=$((i + 1))
 done
-log "mount did not appear"
+
+if mount | grep -Eq "//[^ ]*@?${HOST}${VOLUME} on "; then
+    log "mounted, but not at ${MOUNT}"
+else
+    log "mount did not appear"
+fi
