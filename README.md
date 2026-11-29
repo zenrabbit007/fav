@@ -159,6 +159,57 @@ launchctl bootout gui/$(id -u)/com.max.fav 2>/dev/null
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.max.fav.plist
 ```
 
+### Installing on another Mac
+
+There is no installer — `Fav.app` is a 1.2 MB bundle, and "installing" is
+copying it to `~/Applications`. Three routes, all without an Apple ID:
+
+```sh
+# 1. build it there (needs `xcode-select --install`, ~10 s, no network)
+git clone https://github.com/zenrabbit007/fav.git ~/smb-search
+cd ~/smb-search/macapp && ./install-app.sh      # build + install + login agent
+
+# 2. or copy the built bundle (rsync/scp add no quarantine flag)
+rsync -a --delete macapp/build/Fav.app/ mini:~/Applications/Fav.app/
+
+# 3. or make a drag-to-install disk image
+macapp/make-dmg.sh                              # build/Fav.dmg, 804 KB
+```
+
+Settings migrate in two files, so the new Mac needs no typing:
+
+```sh
+defaults export com.max.fav ~/fav-settings.plist   # on the old Mac
+# copy that file over, then on the new Mac:
+defaults import com.max.fav ~/fav-settings.plist
+```
+
+The token lives in `~/Library/Application Support/Fav/token` (mode `0600`);
+copy it to the same path, or paste it into Settings ▸ Server and let the app
+write it. `sudo cat /etc/smbsearch/env` on the server prints `SMBSEARCH_TOKEN=`.
+
+**Signing.** Builds are ad-hoc signed (`codesign -s -`), which is all an app
+built on that Mac needs on Apple Silicon; no developer account, no
+notarisation. Two consequences:
+
+- a copy that arrives with `com.apple.quarantine` (AirDrop, browser, DMG) is
+  **rejected** by Gatekeeper — `spctl -a build/Fav.app` says `rejected`. Either
+  `xattr -dr com.apple.quarantine /Applications/Fav.app`, or right-click ▸ Open
+  once;
+- handing it to someone else, or shipping a DMG that opens silently, needs a
+  Developer ID and notarisation, which needs a paid Apple Developer Program
+  membership:
+
+  ```sh
+  codesign --force --options runtime --sign "Developer ID Application: NAME (TEAM)" build/Fav.app
+  xcrun notarytool submit build/Fav.dmg --keychain-profile fav --wait
+  xcrun stapler staple build/Fav.dmg
+  ```
+
+The binary is `arm64` only (`Format=app bundle with Mach-O thin (arm64)`), so it
+runs on any Apple Silicon Mac, M4 mini included; on an Intel Mac build it there
+instead.
+
 ### Keeping the share mounted
 
 macOS ejects an SMB mount when its TCP session dies — Wi-Fi drop, sleep, NAS
