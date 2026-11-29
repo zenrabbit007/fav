@@ -172,10 +172,12 @@ that placement needs a Finder Sync extension. If it is missing, enable it in
 System Settings → Keyboard → Keyboard Shortcuts → Services; a fresh install may
 need one log out/in for Launch Services to pick it up.
 
-The Dock icon comes from `Resources/icon.svg`: [`make-icon.sh`](macapp/make-icon.sh)
-rasterises it with QuickLook, composes it on the Big Sur icon grid, and writes
-`AppIcon.icns`, which `make-app.sh` copies into the bundle. Edit the SVG and
-rebuild — no rsvg or Inkscape needed.
+The Dock icon is drawn by [`make-icon.swift`](macapp/make-icon.swift) — a white
+magnifier with a lightning bolt on a sunset gradient, centred on the Big Sur
+icon grid. [`make-icon.sh`](macapp/make-icon.sh) renders the 1024 px master,
+expands it into an `.iconset`, and writes `AppIcon.icns`, which `make-app.sh`
+copies into the bundle. Edit the drawing code and rebuild — no SVG rasteriser
+or Inkscape needed.
 
 Settings → **Server** holds the host, port, `Use TLS`, the certificate SHA-256
 to pin, and the token. **Show** reveals the token, **Clear** removes it, and

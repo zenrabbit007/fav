@@ -1,27 +1,22 @@
 #!/bin/bash
-# Builds Resources/AppIcon.icns from Resources/icon.svg.
+# Builds Resources/AppIcon.icns from make-icon.swift.
 #
-# The SVG is rasterised with QuickLook (no rsvg/inkscape dependency), then
-# composed onto the macOS icon grid and expanded into an .iconset.
+# The master is drawn directly at 1024x1024 (no rasteriser dependency), then
+# expanded into an .iconset and packed with iconutil.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SRC="Resources/icon.svg"
 OUT="Resources/AppIcon.icns"
-[ -f "$SRC" ] || { echo "missing $SRC" >&2; exit 1; }
+[ -f make-icon.swift ] || { echo "missing make-icon.swift" >&2; exit 1; }
 
-if [ -f "$OUT" ] && [ ! "$SRC" -nt "$OUT" ] && [ ! make-icon.swift -nt "$OUT" ]; then
+if [ -f "$OUT" ] && [ ! make-icon.swift -nt "$OUT" ]; then
   exit 0
 fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-qlmanage -t -s 1024 -o "$TMP" "$SRC" >/dev/null 2>&1
-GLYPH="$TMP/icon.svg.png"
-[ -f "$GLYPH" ] || { echo "QuickLook could not render $SRC" >&2; exit 1; }
-
-swift make-icon.swift "$GLYPH" "$TMP/master.png"
+swift make-icon.swift "$TMP/master.png"
 
 SET="$TMP/AppIcon.iconset"
 mkdir -p "$SET"
