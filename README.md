@@ -250,7 +250,8 @@ matters.
 macapp/install-smbmount.sh                                      # the SMB share already mounted
 macapp/install-smbmount.sh smb://user@fileserver/photos         # mount point /Volumes/photos
 macapp/install-smbmount.sh smb://user@fileserver/photos /Volumes/media  # explicit mount point
-macapp/install-smbmount.sh --uninstall                          # stop watching, remove the agent
+macapp/install-smbmount.sh --events ...                         # also wake on network changes
+macapp/install-smbmount.sh --uninstall                          # stop watching, remove the agents
 ```
 
 With no arguments it adopts whatever SMB share is mounted right now — URL and
@@ -259,6 +260,17 @@ are mounted. The installer prints what it found, copies the script to
 `~/Library/Application Support/Fav/`, writes the agent with those values baked
 in, and loads it. It is idempotent — run it again to change the share, the
 password, or reinstall.
+
+`--events` adds a second agent, `com.max.smbnet`, that streams
+`scutil -W -r <host>` and kickstarts the remount agent whenever reachability
+changes, so a network that comes back is mounted in seconds instead of at the
+next tick. Treat it as a fast path, not the guarantee: the 20 s tick is what
+always repairs the mount, and the event path cannot be verified without a real
+network change — `scutil -r` answers "Reachable" for every name behind a TUN
+(VPN clients, FlClash in TUN mode, some corporate agents), so the stream then
+only reflects DNS and interface churn. To check it on a normal network, turn
+Wi-Fi off for ten seconds; `/tmp/smbnet.log` should show a reachability event
+and the share should be back within a few seconds of Wi-Fi returning.
 
 Check on it without changing anything:
 
