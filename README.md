@@ -159,6 +159,32 @@ launchctl bootout gui/$(id -u)/com.max.fav 2>/dev/null
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.max.fav.plist
 ```
 
+### Keeping the share mounted
+
+macOS ejects an SMB mount when its TCP session dies — Wi-Fi drop, sleep, NAS
+reboot — and nothing remounts it. `com.max.smbmount` closes that gap: every
+minute it checks a mount is present, probes port 445 first (so a laptop off the
+LAN never shows a Finder alert), and remounts through Finder, which reuses the
+password already saved in your login Keychain — no prompt, no secret on disk.
+
+```sh
+SUP="$HOME/Library/Application Support/Fav"
+mkdir -p "$SUP" && cp macapp/smbmount.sh "$SUP/smbmount.sh" && chmod 755 "$SUP/smbmount.sh"
+sed "s|__SCRIPT__|$SUP/smbmount.sh|" macapp/com.max.smbmount.plist \
+  > ~/Library/LaunchAgents/com.max.smbmount.plist
+launchctl bootout gui/$(id -u)/com.max.smbmount 2>/dev/null
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.max.smbmount.plist
+```
+
+The share URL and mount point are the script's last two arguments in the plist.
+It writes `/tmp/smbmount.log` only when it acts, and refuses to mount over a
+non-empty directory. Remounting goes through Finder, so a Finder window may
+appear when it reconnects; it is silent otherwise.
+
+The alternatives are `autofs` (`/etc/auto_master`, root-only, plaintext password
+in a map file, mounts outside `/Volumes`) and a third-party watcher such as
+AutoMounter. Neither is needed here.
+
 ### Search from a folder in Finder
 
 Right-click a folder → **Quick Actions → Search in Fav**. The app comes forward
