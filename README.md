@@ -175,15 +175,21 @@ The password is in the `open` argument for a few milliseconds; if that matters,
 move the share to a dedicated key and rotate it.
 
 ```sh
-SUP="$HOME/Library/Application Support/Fav"
-mkdir -p "$SUP" && cp macapp/smbmount.sh "$SUP/smbmount.sh" && chmod 755 "$SUP/smbmount.sh"
-sed "s|__SCRIPT__|$SUP/smbmount.sh|" macapp/com.max.smbmount.plist \
-  > ~/Library/LaunchAgents/com.max.smbmount.plist
-launchctl bootout gui/$(id -u)/com.max.smbmount 2>/dev/null
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.max.smbmount.plist
+macapp/install-smbmount.sh                                   # smb://user@fileserver/data → /Volumes/data
+macapp/install-smbmount.sh smb://user@fileserver/photos /Volumes/photos   # any share
 ```
 
-The share URL and mount point are the script's last two arguments in the plist.
+The installer prints what it found, copies the script to
+`~/Library/Application Support/Fav/`, writes the agent with your share URL and
+mount point baked in, and loads it. It is idempotent — run it again to change
+the share or reinstall.
+
+**On another Mac**, clone the repo and run the same command. The one
+precondition is the password: connect to the share once in Finder
+(*Go ▸ Connect to Server*, tick "Remember this password in my keychain") so
+there is a Keychain item to read. The installer tells you if it is missing; the
+agent still installs but stays idle until the item exists.
+
 It writes `/tmp/smbmount.log` only when it acts, and refuses to mount over a
 non-empty directory. If no Keychain password is found it logs and gives up
 rather than prompting. Remounting goes through Finder, so a Finder window may
