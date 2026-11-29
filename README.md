@@ -220,7 +220,7 @@ process that touches it — Finder included — blocks in the kernel for up to
 beachball: the problem is not in Finder, so quitting Finder does not help while
 the dead mount is still there.
 
-`com.max.smbmount` runs every 20 seconds and handles both cases:
+`com.max.smbmount` is a single agent that handles both cases:
 
 - it probes the mounted share with a call that really reaches the server
   (`xattr`; `stat`, `readdir` and `statfs` are answered from smbfs's cache, so a
@@ -232,8 +232,19 @@ the dead mount is still there.
   minutes, so a server that is away cannot build up a queue of Finder mount
   requests — that queue is the other way a broken share freezes Finder.
 
+It is woken by reachability: `smbmountd.sh` keeps a `scutil -W -r <host>` stream
+open and runs the check the moment the network changes, so coming back from a
+Wi-Fi drop is noticed in seconds. There is no timer and nothing else runs.
+
+The trade-off is deliberate: a session that dies while the network stays put — a
+rebooted server keeps its route, a wedged session keeps its volume — emits no
+event, so the share waits for the next network change or login. `smbmount.sh`
+`<share> <mount>` run by hand is the escape hatch, and it is the same code the
+agent runs.
+
 It writes `/tmp/smbmount.log` only when it acts, and refuses to mount over a
-non-empty directory.
+non-empty directory. `smbmount.sh` on its own is still a plain one-shot command:
+the agent just runs it in a loop.
 
 Credentials: Finder's own Keychain lookup is what pops the password dialog after
 a drop, and `mount_smbfs -N` does not read the Keychain at all (it only reuses a
@@ -250,27 +261,15 @@ matters.
 macapp/install-smbmount.sh                                      # the SMB share already mounted
 macapp/install-smbmount.sh smb://user@fileserver/photos         # mount point /Volumes/photos
 macapp/install-smbmount.sh smb://user@fileserver/photos /Volumes/media  # explicit mount point
-macapp/install-smbmount.sh --events ...                         # also wake on network changes
-macapp/install-smbmount.sh --uninstall                          # stop watching, remove the agents
+macapp/install-smbmount.sh --uninstall                          # stop watching, remove the agent
 ```
 
 With no arguments it adopts whatever SMB share is mounted right now — URL and
 mount point both — and refuses with the list to choose from when none or several
-are mounted. The installer prints what it found, copies the script to
+are mounted. The installer prints what it found, copies the scripts to
 `~/Library/Application Support/Fav/`, writes the agent with those values baked
 in, and loads it. It is idempotent — run it again to change the share, the
 password, or reinstall.
-
-`--events` adds a second agent, `com.max.smbnet`, that streams
-`scutil -W -r <host>` and kickstarts the remount agent whenever reachability
-changes, so a network that comes back is mounted in seconds instead of at the
-next tick. Treat it as a fast path, not the guarantee: the 20 s tick is what
-always repairs the mount, and the event path cannot be verified without a real
-network change — `scutil -r` answers "Reachable" for every name behind a TUN
-(VPN clients, FlClash in TUN mode, some corporate agents), so the stream then
-only reflects DNS and interface churn. To check it on a normal network, turn
-Wi-Fi off for ten seconds; `/tmp/smbnet.log` should show a reachability event
-and the share should be back within a few seconds of Wi-Fi returning.
 
 Check on it without changing anything:
 

@@ -1,43 +1,38 @@
 #!/bin/sh
-# Installs the SMB remount watcher (com.max.smbmount) for the current user.
+# Installs the SMB remount agent (com.max.smbmount) for the current user.
 #
-# usage: install-smbmount.sh [--events] [share-url] [mount-point]
+# usage: install-smbmount.sh [share-url] [mount-point]
 #        install-smbmount.sh                       # the SMB share already mounted
 #        install-smbmount.sh smb://user@host/share  # mount point defaults to /Volumes/<share>
-#        install-smbmount.sh --events ...           # also wake on network changes
-#        install-smbmount.sh [--events] --uninstall # stop watching, remove the agents
+#        install-smbmount.sh --uninstall            # stop watching, remove the agent
 #
-# Run it in Terminal on the Mac itself: the agents are launchd user agents, so
-# they need a GUI login session.
+# Run it in Terminal on the Mac itself: the agent is a launchd user agent, so
+# it needs a GUI login session.
 
 set -eu
 
-EVENTS=0
 UNINSTALL=0
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --events) EVENTS=1; shift ;;
-        --uninstall) UNINSTALL=1; shift ;;
-        *) break ;;
-    esac
-done
+if [ "${1:-}" = "--uninstall" ]; then
+    UNINSTALL=1
+    shift
+fi
 
 SHARE="${1:-}"
 MOUNT="${2:-}"
 LABEL="com.max.smbmount"
-NETLABEL="com.max.smbnet"
+OLD_LABEL="com.max.smbnet"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SUPPORT="$HOME/Library/Application Support/Fav"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-NETPLIST="$HOME/Library/LaunchAgents/$NETLABEL.plist"
+OLD_PLIST="$HOME/Library/LaunchAgents/$OLD_LABEL.plist"
 
 if [ "$UNINSTALL" = 1 ]; then
     launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-    launchctl bootout "gui/$(id -u)/$NETLABEL" 2>/dev/null || true
-    rm -f "$PLIST" "$NETPLIST" "$SUPPORT/smbmount.sh" "$SUPPORT/smbnet.sh" \
-          "$SUPPORT/smbmount.backoff"
+    launchctl bootout "gui/$(id -u)/$OLD_LABEL" 2>/dev/null || true
+    rm -f "$PLIST" "$OLD_PLIST" "$SUPPORT/smbmount.sh" "$SUPPORT/smbmountd.sh" \
+          "$SUPPORT/smbnet.sh" "$SUPPORT/smbmount.backoff"
     rmdir "$SUPPORT/smbmount.lock" 2>/dev/null || true
-    echo "removed the $LABEL and $NETLABEL agents; the share is no longer remounted automatically"
+    echo "removed the $LABEL agent; the share is no longer remounted automatically"
     exit 0
 fi
 
@@ -128,35 +123,34 @@ fi
 
 mkdir -p "$SUPPORT" "$HOME/Library/LaunchAgents"
 cp "$HERE/smbmount.sh" "$SUPPORT/smbmount.sh"
-chmod 755 "$SUPPORT/smbmount.sh"
+cp "$HERE/smbmountd.sh" "$SUPPORT/smbmountd.sh"
+chmod 755 "$SUPPORT/smbmount.sh" "$SUPPORT/smbmountd.sh"
 
-sed -e "s|__SCRIPT__|$SUPPORT/smbmount.sh|" \
+# The agent is the daemon: it runs the check on every reachability change.
+# Older installs used a timer agent plus a separate watcher.
+launchctl bootout "gui/$(id -u)/$OLD_LABEL" 2>/dev/null || true
+rm -f "$OLD_PLIST" "$SUPPORT/smbnet.sh"
+
+sed -e "s|__SCRIPT__|$SUPPORT/smbmountd.sh|" \
     -e "s|__SHARE__|$SHARE|" \
     -e "s|__MOUNT__|$MOUNT|" \
     "$HERE/$LABEL.plist" > "$PLIST"
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-launchctl kickstart -k "gui/$(id -u)/$LABEL"
+# bootstrap returns EIO while a previous instance of the job is still going
+# away, so retry briefly instead of failing the install.
+i=0
+while [ "$i" -lt 10 ]; do
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break
+    sleep 0.5
+    i=$((i + 1))
+done
+if ! launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    echo "could not load $PLIST" >&2
+    exit 1
+fi
 
 echo "installed $PLIST"
+echo "agent:   reacts to reachability changes for $HOST"
 echo "log:     /tmp/smbmount.log"
 echo "status:  '$SUPPORT/smbmount.sh' '$SHARE' '$MOUNT' --status"
-
-# Optional fast path: wake the agent on network changes. The 20 s tick is what
-# guarantees a repair, so this only ever shortens the window.
-if [ "$EVENTS" = 1 ]; then
-    cp "$HERE/smbnet.sh" "$SUPPORT/smbnet.sh"
-    chmod 755 "$SUPPORT/smbnet.sh"
-    sed -e "s|__SCRIPT__|$SUPPORT/smbnet.sh|" \
-        -e "s|__HOST__|$HOST|" \
-        -e "s|__LABEL__|$LABEL|" \
-        "$HERE/$NETLABEL.plist" > "$NETPLIST"
-    launchctl bootout "gui/$(id -u)/$NETLABEL" 2>/dev/null || true
-    launchctl bootstrap "gui/$(id -u)" "$NETPLIST"
-    echo "events:  $NETPLIST (reachability of $HOST, log /tmp/smbnet.log)"
-else
-    launchctl bootout "gui/$(id -u)/$NETLABEL" 2>/dev/null || true
-    rm -f "$NETPLIST" "$SUPPORT/smbnet.sh"
-    echo "events:  off (pass --events to wake on network changes)"
-fi
