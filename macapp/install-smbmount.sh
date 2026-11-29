@@ -4,6 +4,7 @@
 # usage: install-smbmount.sh [share-url] [mount-point]
 #        install-smbmount.sh                       # the SMB share already mounted
 #        install-smbmount.sh smb://user@host/share  # mount point defaults to /Volumes/<share>
+#        install-smbmount.sh --uninstall            # stop watching and remove the agent
 #
 # Run it in Terminal on the Mac itself: the agent is a launchd user agent, so
 # it needs a GUI login session.
@@ -16,6 +17,14 @@ LABEL="com.max.smbmount"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SUPPORT="$HOME/Library/Application Support/Fav"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+
+if [ "$SHARE" = "--uninstall" ]; then
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    rm -f "$PLIST" "$SUPPORT/smbmount.sh" "$SUPPORT/smbmount.backoff"
+    rmdir "$SUPPORT/smbmount.lock" 2>/dev/null || true
+    echo "removed the $LABEL agent; the share is no longer remounted automatically"
+    exit 0
+fi
 
 # With no share given, adopt whatever SMB share is mounted right now.
 if [ -z "$SHARE" ]; then
@@ -65,18 +74,35 @@ echo "share:  $SHARE"
 echo "mount:  $MOUNT"
 echo "host:   $HOST${ACCOUNT:+ (account $ACCOUNT)}"
 
-# The script authenticates with the password Finder saved, so it must exist.
-PASS=""
-if [ -n "$ACCOUNT" ]; then
-    PASS="$(/usr/bin/security find-internet-password -s "$HOST" -a "$ACCOUNT" -w 2>/dev/null || true)"
+# The agent needs the password to remount without stopping to ask. It lives in
+# a Keychain item of our own, because Finder rewrites the item it saved for the
+# server on every mount and that drops the trust that let `security` read it.
+CRED_SERVICE="com.max.fav.smb"
+CRED_ACCOUNT="${ACCOUNT:-$HOST}"
+
+PASS="${SMBMOUNT_PASSWORD:-}"
+if [ -z "$PASS" ]; then
+    PASS="$(/usr/bin/security find-generic-password -s "$CRED_SERVICE" -a "$CRED_ACCOUNT" -w 2>/dev/null || true)"
 fi
-[ -n "$PASS" ] || PASS="$(/usr/bin/security find-internet-password -s "$HOST" -w 2>/dev/null || true)"
+if [ -z "$PASS" ] && [ -t 0 ]; then
+    printf 'SMB password for %s (stored in your login keychain): ' "$CRED_ACCOUNT" >&2
+    stty -echo 2>/dev/null || true
+    IFS= read -r PASS || true
+    stty echo 2>/dev/null || true
+    printf '\n' >&2
+fi
+
 if [ -n "$PASS" ]; then
-    echo "keychain: password for $HOST found"
+    # The password is in argv for the few milliseconds this runs, which is the
+    # only way `security` takes it without its own prompt.
+    if /usr/bin/security add-generic-password -U -s "$CRED_SERVICE" -a "$CRED_ACCOUNT" \
+            -T /usr/bin/security -w "$PASS" >/dev/null 2>&1; then
+        echo "credential: stored as keychain item $CRED_SERVICE / $CRED_ACCOUNT"
+    else
+        echo "credential: could not store the password in the keychain" >&2
+    fi
 else
-    echo "keychain: NO password for $HOST" >&2
-    echo "  Connect once in Finder (Go > Connect to Server > $SHARE) with" >&2
-    echo "  \"Remember this password in my keychain\" ticked, then run this again." >&2
+    echo "credential: none given; remounts will let Finder ask for the password" >&2
 fi
 
 if /usr/bin/nc -z -G 2 "$HOST" 445 >/dev/null 2>&1; then
@@ -100,3 +126,4 @@ launchctl kickstart -k "gui/$(id -u)/$LABEL"
 
 echo "installed $PLIST"
 echo "log:     /tmp/smbmount.log"
+echo "status:  '$SUPPORT/smbmount.sh' '$SHARE' '$MOUNT' --status"

@@ -212,42 +212,75 @@ instead.
 
 ### Keeping the share mounted
 
-macOS ejects an SMB mount when its TCP session dies — Wi-Fi drop, sleep, NAS
-reboot — and nothing remounts it. `com.max.smbmount` closes that gap: every
-minute it checks a mount is present, probes port 445 first (so a laptop off the
-LAN never shows a Finder alert), and remounts through Finder.
+macOS treats an SMB share as a network filesystem and handles a dead session
+badly in two different ways. Usually it ejects the mount, and nothing remounts
+it. Worse, it sometimes leaves the mount behind in a dead state, and then every
+process that touches it — Finder included — blocks in the kernel for up to
+`kern_hard_deadtimer`, **600 seconds** by default. That is the "Finder hung"
+beachball: the problem is not in Finder, so quitting Finder does not help while
+the dead mount is still there.
 
-Credentials are the fiddly part: Finder's own Keychain lookup is what pops the
-"enter your password" dialog after a drop, and `mount_smbfs -N` does not read
-the Keychain at all (it only reuses a session that is still alive). So the
-script reads the saved password with `security` — already trusted, so no
-prompt — and hands it to Finder in the URL. No prompt, nothing written to disk.
-The password is in the `open` argument for a few milliseconds; if that matters,
-move the share to a dedicated key and rotate it.
+`com.max.smbmount` runs every minute and handles both cases:
+
+- it probes the mounted share with a call that really reaches the server
+  (`xattr`; `stat`, `readdir` and `statfs` are answered from smbfs's cache, so a
+  wedged share looks perfectly healthy to them). A mount that fails two probes
+  in a row is force-unmounted, which releases Finder immediately;
+- a missing mount is re-created through Finder with the password handed over in
+  the URL, so it never stops to ask;
+- only one attempt can run at a time, and failed attempts back off for ten
+  minutes, so a server that is away cannot build up a queue of Finder mount
+  requests — that queue is the other way a broken share freezes Finder.
+
+It writes `/tmp/smbmount.log` only when it acts, and refuses to mount over a
+non-empty directory.
+
+Credentials: Finder's own Keychain lookup is what pops the password dialog after
+a drop, and `mount_smbfs -N` does not read the Keychain at all (it only reuses a
+session that is still alive). So the installer asks for the SMB password once,
+in the terminal, and stores it in a Keychain item of its own,
+`com.max.fav.smb`, which the agent then reads without a prompt. It has to be a
+separate item: Finder rewrites the item it saved for the server on every mount,
+and the rewritten item no longer trusts `security`, so the agent would block on a
+modal prompt instead of remounting. The password appears in `open`'s argument
+for a few milliseconds; move the share to a dedicated key and rotate it if that
+matters.
 
 ```sh
 macapp/install-smbmount.sh                                      # the SMB share already mounted
 macapp/install-smbmount.sh smb://user@fileserver/photos         # mount point /Volumes/photos
 macapp/install-smbmount.sh smb://user@fileserver/photos /Volumes/media  # explicit mount point
+macapp/install-smbmount.sh --uninstall                          # stop watching, remove the agent
 ```
 
 With no arguments it adopts whatever SMB share is mounted right now — URL and
-mount point both — and refuses with the list to choose from when none or
-several are mounted. The installer prints what it found, copies the script to
+mount point both — and refuses with the list to choose from when none or several
+are mounted. The installer prints what it found, copies the script to
 `~/Library/Application Support/Fav/`, writes the agent with those values baked
-in, and loads it. It is idempotent — run it again to change the share or
-reinstall.
+in, and loads it. It is idempotent — run it again to change the share, the
+password, or reinstall.
 
-**On another Mac**: clone the repo, connect to the share once in Finder
-(*Go ▸ Connect to Server*, tick "Remember this password in my keychain") so
-there is a Keychain item to read, then run `macapp/install-smbmount.sh` with no
-arguments. The installer tells you if the password or the network is missing;
-the agent still installs but stays idle until the item exists.
+Check on it without changing anything:
 
-It writes `/tmp/smbmount.log` only when it acts, and refuses to mount over a
-non-empty directory. If no Keychain password is found it logs and gives up
-rather than prompting. Remounting goes through Finder, so a Finder window may
-appear when it reconnects; it is silent otherwise.
+```sh
+"$HOME/Library/Application Support/Fav/smbmount.sh" smb://user@fileserver/data /Volumes/data --status
+```
+
+If Finder is already stuck on a dead share, either wait for the agent (at most a
+minute) or release it by hand:
+
+```sh
+diskutil unmount force /Volumes/data
+```
+
+For a share that is reached over a flaky link, you can also make every SMB mount
+soft, so a wedged call fails in about 30 s instead of 600 s even when the agent
+is not running: add `soft=yes` under `[default]` in `/etc/nsmb.conf` (root). The
+trade-off is that writes during an outage fail instead of waiting.
+
+**On another Mac**: clone the repo and run `macapp/install-smbmount.sh` — with
+no argument it adopts the share that is mounted there. It prompts for the SMB
+password once and stores it in that Mac's Keychain; nothing else to do.
 
 The alternatives are `autofs` (`/etc/auto_master`, root-only, plaintext password
 in a map file, mounts outside `/Volumes`) and a third-party watcher such as
