@@ -175,20 +175,23 @@ The password is in the `open` argument for a few milliseconds; if that matters,
 move the share to a dedicated key and rotate it.
 
 ```sh
-macapp/install-smbmount.sh                                   # smb://user@fileserver/data → /Volumes/data
-macapp/install-smbmount.sh smb://user@fileserver/photos /Volumes/photos   # any share
+macapp/install-smbmount.sh                                      # the SMB share already mounted
+macapp/install-smbmount.sh smb://user@fileserver/photos                  # mount point /Volumes/photos
+macapp/install-smbmount.sh smb://user@fileserver/photos /Volumes/media   # explicit mount point
 ```
 
-The installer prints what it found, copies the script to
-`~/Library/Application Support/Fav/`, writes the agent with your share URL and
-mount point baked in, and loads it. It is idempotent — run it again to change
-the share or reinstall.
+With no arguments it adopts whatever SMB share is mounted right now — URL and
+mount point both — and refuses with the list to choose from when none or
+several are mounted. The installer prints what it found, copies the script to
+`~/Library/Application Support/Fav/`, writes the agent with those values baked
+in, and loads it. It is idempotent — run it again to change the share or
+reinstall.
 
-**On another Mac**, clone the repo and run the same command. The one
-precondition is the password: connect to the share once in Finder
+**On another Mac**: clone the repo, connect to the share once in Finder
 (*Go ▸ Connect to Server*, tick "Remember this password in my keychain") so
-there is a Keychain item to read. The installer tells you if it is missing; the
-agent still installs but stays idle until the item exists.
+there is a Keychain item to read, then run `macapp/install-smbmount.sh` with no
+arguments. The installer tells you if the password or the network is missing;
+the agent still installs but stays idle until the item exists.
 
 It writes `/tmp/smbmount.log` only when it acts, and refuses to mount over a
 non-empty directory. If no Keychain password is found it logs and gives up

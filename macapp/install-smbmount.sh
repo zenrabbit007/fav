@@ -2,24 +2,55 @@
 # Installs the SMB remount watcher (com.max.smbmount) for the current user.
 #
 # usage: install-smbmount.sh [share-url] [mount-point]
-#        install-smbmount.sh smb://user@fileserver/data /Volumes/data
+#        install-smbmount.sh                       # the SMB share already mounted
+#        install-smbmount.sh smb://user@fileserver/data     # mount point defaults to /Volumes/<share>
 #
 # Run it in Terminal on the Mac itself: the agent is a launchd user agent, so
 # it needs a GUI login session.
 
 set -eu
 
-SHARE="${1:-smb://user@fileserver/data}"
-MOUNT="${2:-/Volumes/data}"
+SHARE="${1:-}"
+MOUNT="${2:-}"
 LABEL="com.max.smbmount"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SUPPORT="$HOME/Library/Application Support/Fav"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
+# With no share given, adopt whatever SMB share is mounted right now.
+if [ -z "$SHARE" ]; then
+    MOUNTED="$(mount | grep " (smbfs," || true)"
+    COUNT="$(printf '%s' "$MOUNTED" | grep -c " on " || true)"
+    case "$COUNT" in
+        1)
+            LINE="$(printf '%s' "$MOUNTED" | head -1)"
+            SHARE="smb:${LINE%% on *}"
+            [ -n "$MOUNT" ] || MOUNT="${LINE#* on }"
+            MOUNT="${MOUNT%% (*}"
+            ;;
+        0)
+            echo "no SMB share is mounted." >&2
+            echo "usage: install-smbmount.sh smb://user@host/share [mount-point]" >&2
+            exit 2
+            ;;
+        *)
+            echo "several SMB shares are mounted; pass the one to watch:" >&2
+            printf '%s\n' "$MOUNTED" | sed -E 's/^([^ ]+) on (.*) \(smbfs.*$/  \1  ->  \2/' >&2
+            echo "usage: install-smbmount.sh smb://user@host/share [mount-point]" >&2
+            exit 2
+            ;;
+    esac
+fi
+
 case "$SHARE" in
     smb://*/*) ;;
     *) echo "share URL must look like smb://user@host/share" >&2; exit 2 ;;
 esac
+
+# A share given without a mount point lands where Finder would put it.
+if [ -z "$MOUNT" ]; then
+    MOUNT="/Volumes/${SHARE##*/}"
+fi
 
 REST="${SHARE#smb://}"
 AUTHORITY="${REST%%/*}"
