@@ -24,12 +24,14 @@ if let index = CommandLine.arguments.firstIndex(of: "--selftest") {
 }
 
 // Only one normal instance: launchd + a manual launch otherwise leave two
-// menu-bar icons and a stolen hotkey.
-if CommandLine.arguments.count == 1 {
+// menu-bar icons and a stolen hotkey. The agent's launch counts too — at login
+// the user may already have started the app from the Dock.
+let startsInBackground = CommandLine.arguments.contains("--background")
+if CommandLine.arguments.count == 1 || startsInBackground {
     let others = NSRunningApplication.runningApplications(withBundleIdentifier: "com.max.fav")
         .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
     if let existing = others.first {
-        existing.activate()
+        if !startsInBackground { existing.activate() }
         exit(0)
     }
 }

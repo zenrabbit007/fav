@@ -191,7 +191,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // it is only minimized or buried behind other apps
         guard window != nil else { return true }
         if window.isMiniaturized { window.deminiaturize(nil) }
-        showWindow()
+        if window.isVisible && window.isKeyWindow {
+            window.makeKeyAndOrderFront(nil)  // already in front: do not steal focus from the list
+        } else {
+            showWindow()
+        }
         return true
     }
 
