@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keeps the SMB share mounted. Run by com.max.smbmount once a minute.
+# Keeps the SMB share mounted. Run by com.max.smbmount every 20 seconds.
 #
 # macOS treats an SMB share as a network filesystem: when the TCP session dies
 # (Wi-Fi drop, sleep, server reboot) the mount is either ejected - and nothing

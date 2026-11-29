@@ -220,7 +220,7 @@ process that touches it — Finder included — blocks in the kernel for up to
 beachball: the problem is not in Finder, so quitting Finder does not help while
 the dead mount is still there.
 
-`com.max.smbmount` runs every minute and handles both cases:
+`com.max.smbmount` runs every 20 seconds and handles both cases:
 
 - it probes the mounted share with a call that really reaches the server
   (`xattr`; `stat`, `readdir` and `statfs` are answered from smbfs's cache, so a
