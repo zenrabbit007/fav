@@ -210,9 +210,12 @@ def row_for(path: str, is_dir: int) -> tuple:
 class Store:
     """Owns the SQLite database: builds it, mutates it, swaps it."""
 
-    def __init__(self, root: str, db_path: str) -> None:
+    def __init__(self, root: str, db_path: str, exclude: list[str] | None = None) -> None:
         self.root = root.rstrip(os.sep) or os.sep
         self.db_path = db_path
+        # Subtrees kept out of the index, e.g. the copy of the server config
+        # published on the share (it holds the token).
+        self.exclude = [os.path.normpath(p).rstrip(os.sep) for p in (exclude or [])]
         self.lock = threading.RLock()
         self.rebuilding = threading.Event()
         self.on_dir = None  # installed by the Watcher
@@ -231,6 +234,16 @@ class Store:
         }
 
     # -- connections ------------------------------------------------------
+
+    def excluded(self, path: str) -> bool:
+        return any(path == p or path.startswith(p + os.sep) for p in self.exclude)
+
+    def prune_excluded(self, dirnames: list[str], dirpath: str) -> None:
+        """Drop excluded subtrees in place, so os.walk neither lists nor enters them."""
+        if self.exclude:
+            dirnames[:] = [
+                d for d in dirnames if not self.excluded(os.path.join(dirpath, d))
+            ]
 
     def connect(self, path: str) -> sqlite3.Connection:
         conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
@@ -304,6 +317,7 @@ class Store:
         for dirpath, _dirnames, _filenames in os.walk(
             self.root, onerror=lambda _err: None
         ):
+            self.prune_excluded(_dirnames, dirpath)
             self.on_dir(dirpath)
             seen += 1
         return seen
@@ -336,6 +350,7 @@ class Store:
         for dirpath, dirnames, filenames in os.walk(
             root, topdown=True, followlinks=False, onerror=on_error
         ):
+            self.prune_excluded(dirnames, dirpath)
             if dirpath != root:
                 batch.append(row_for(dirpath, 1))
                 dirs += 1
@@ -346,8 +361,9 @@ class Store:
                 batch.append(row_for(os.path.join(dirpath, link), 1))
                 dirs += 1
             for name in filenames:
-                batch.append(row_for(os.path.join(dirpath, name), 0))
-                files += 1
+                if not self.excluded(os.path.join(dirpath, name)):
+                    batch.append(row_for(os.path.join(dirpath, name), 0))
+                    files += 1
             if len(batch) >= 8192:
                 flush()
         flush()
@@ -483,6 +499,8 @@ class Store:
 
     def upsert(self, conn: sqlite3.Connection, path: str, pid: int | None = None) -> int:
         """Index a path; recurse into it when it is a directory."""
+        if self.excluded(path):
+            return 0
         try:
             st = os.lstat(path)
         except OSError:
@@ -502,6 +520,7 @@ class Store:
         for dirpath, dirnames, filenames in os.walk(
             path, topdown=True, followlinks=False, onerror=on_error
         ):
+            self.prune_excluded(dirnames, dirpath)
             dir_id = root_id
             if dirpath != path:
                 dir_id = self.put(conn, dirpath, 1)
@@ -513,6 +532,8 @@ class Store:
                 self.put(conn, os.path.join(dirpath, link), 1, dir_id)
                 added += 1
             for name in filenames:
+                if self.excluded(os.path.join(dirpath, name)):
+                    continue
                 self.put(conn, os.path.join(dirpath, name), 0, dir_id)
                 added += 1
         return added
@@ -1283,7 +1304,9 @@ def main(argv: list[str] | None = None) -> int:
     db_path = os.path.expanduser(args.db)
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
 
-    STORE = Store(SERVER_ROOT, db_path)
+    # .fav holds the copy of the server settings published for clients; it is
+    # not part of the share's contents and must not show up in search results.
+    STORE = Store(SERVER_ROOT, db_path, [os.path.join(SERVER_ROOT, ".fav")])
     watcher = Watcher(STORE)
     WATCHER = watcher
     STORE.on_dir = watcher.add_watch

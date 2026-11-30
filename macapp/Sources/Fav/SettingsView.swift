@@ -45,7 +45,7 @@ struct SettingsView: View {
                     Button("Clear") { settings.clearToken() }
                         .disabled(settings.token.isEmpty)
                 }
-                Text("The token is kept in ~/Library/Application Support/Fav/token (readable only by you) and is only sent as the X-Token header. Get the value from the server: sudo cat /etc/smbsearch/env (install.sh prints it too). A certificate fingerprint pins the server and makes a private CA unnecessary — leave it empty to use the system trust store.")
+                Text("The token is kept in ~/Library/Application Support/Fav/token (readable only by you) and is only sent as the X-Token header. Detect from share adopts host, port, TLS, token and certificate pin from <share>/.fav/server.json when the server publishes it; otherwise get the values from the server with sudo cat /etc/smbsearch/env. A certificate fingerprint pins the server and makes a private CA unnecessary — leave it empty to use the system trust store.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -91,15 +91,20 @@ struct SettingsView: View {
         }
     }
 
-    /// Reads host/share/path from the mounted volume, then adopts the server's
-    /// index root from /health so the app never has to be told /mnt/data.
+    /// Reads host/share/path from the mounted volume, adopts the settings the
+    /// server published on the share, then checks /health so the app never has
+    /// to be told the token, the pin or /mnt/data.
     private func detect() {
         let info = settings.fillFromMount(settings.sharePath)
+        let published = PublishedServer.read(share: settings.sharePath)
+        published?.adopt(by: settings)
+
         var parts: [String] = []
         if let name = info.name { parts.append("volume “\(name)”") }
         if let host = info.host { parts.append("server \(host)") }
         if let share = info.shareURL { parts.append(share) }
-        mountInfo = info.host == nil
+        if let published { parts.append(published.summary) }
+        mountInfo = parts.isEmpty
             ? "No mounted network volume at that path"
             : parts.joined(separator: " · ")
 

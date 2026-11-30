@@ -101,6 +101,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
   rm -f "$UNIT"
   systemctl daemon-reload
   rm -rf "$PREFIX" "$CONF"
+  rm -f "$ROOT_DIR/.fav/server.json"
+  rmdir "$ROOT_DIR/.fav" 2>/dev/null || true
   if [ "$PURGE" -eq 1 ]; then
     rm -rf "$STATE"
     note "index deleted"
@@ -279,6 +281,36 @@ if [ -z "$HEALTH" ]; then
   exit 1
 fi
 
+# Publish the same parameters where a Mac that mounts the share can find them,
+# so the client's "Detect from share" needs nothing typed by hand. Written as
+# root and read-only for the share's users: the server keeps using /etc/smbsearch/env.
+SHARE_CONF="$ROOT_DIR/.fav"
+install -d -m 755 "$SHARE_CONF"
+SE_TOKEN="$TOKEN" SE_PIN="$PIN" SE_PORT="$PORT" SE_TLS="$TLS" \
+SE_ROOT="$ROOT_DIR" SE_MACROOT="$MAC_ROOT" python3 - "$SHARE_CONF/server.json" <<'PY'
+import json, os, sys, time
+
+env = os.environ
+doc = {
+    "version": 1,
+    "port": int(env["SE_PORT"]),
+    "tls": env["SE_TLS"] == "1",
+    "token": env["SE_TOKEN"],
+    "root": env["SE_ROOT"],
+    "mac_root": env["SE_MACROOT"],
+    "updated": int(time.time()),
+}
+if doc["tls"] and env.get("SE_PIN"):
+    doc["pin"] = env["SE_PIN"]
+with open(sys.argv[1], "w") as fh:
+    json.dump(doc, fh, indent=1, sort_keys=True)
+    fh.write("\n")
+PY
+chown -R root:root "$SHARE_CONF"
+chmod 644 "$SHARE_CONF/server.json"
+chmod 555 "$SHARE_CONF"
+note "published $SHARE_CONF/server.json for client detection"
+
 ENTRIES=$(printf '%s' "$HEALTH" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("entries", "?"))')
 echo "  service  systemctl status $NAME"
 echo "  index    $ENTRIES entries in $STATE/index.db"
@@ -289,6 +321,7 @@ fi
 echo "  token    $TOKEN"
 echo
 echo "  both are in $CONF/env (0600) for later: SMBSEARCH_TOKEN, SMBSEARCH_CERT_SHA256"
+echo "  detect   mount the share and press Detect from share in Fav ($ROOT_DIR/.fav/server.json)"
 echo
 echo "  Fav: Settings -> Server -> host, port, Use TLS, certificate SHA-256, token."
 echo "  Upgrade: cd <checkout> && git pull && sudo $0"

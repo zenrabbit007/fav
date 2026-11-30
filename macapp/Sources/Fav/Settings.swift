@@ -179,3 +179,55 @@ final class Settings: ObservableObject {
         return URL(string: base + path.dropFirst(root.count))
     }
 }
+
+/// The copy of the server settings that `install.sh` publishes on the share,
+/// so a Mac that can mount the share needs nothing typed by hand.
+///
+/// `host` is absent on purpose: the name in the mount table is the one that
+/// just worked, while the server's own hostname may be unreachable from here.
+struct PublishedServer {
+    let host: String?
+    let port: Int?
+    let useTLS: Bool?
+    let fingerprint: String?
+    let token: String?
+    let serverRoot: String?
+
+    static func read(share: String) -> PublishedServer? {
+        guard !share.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: share)
+            .appendingPathComponent(".fav")
+            .appendingPathComponent("server.json")
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return PublishedServer(
+            host: object["host"] as? String,
+            port: object["port"] as? Int,
+            useTLS: object["tls"] as? Bool,
+            fingerprint: object["pin"] as? String,
+            token: object["token"] as? String,
+            serverRoot: object["root"] as? String
+        )
+    }
+
+    /// Anything missing from the file keeps the value already configured.
+    func adopt(by settings: Settings) {
+        if let host, !host.isEmpty { settings.host = host }
+        if let port { settings.port = port }
+        if let useTLS { settings.useTLS = useTLS }
+        if let fingerprint, !fingerprint.isEmpty { settings.fingerprint = fingerprint }
+        if let token, !token.isEmpty { settings.token = token }
+        if let serverRoot, !serverRoot.isEmpty { settings.serverRoot = serverRoot }
+    }
+
+    var summary: String {
+        var parts = ["settings from share"]
+        if let port { parts.append("port \(port)") }
+        if token?.isEmpty == false { parts.append("token") }
+        if let fingerprint, !fingerprint.isEmpty {
+            parts.append("pin \(fingerprint.prefix(8))…")
+        }
+        return parts.joined(separator: " · ")
+    }
+}

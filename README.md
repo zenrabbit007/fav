@@ -59,6 +59,7 @@ this layout behind:
 | `/etc/smbsearch/tls/` | self-signed certificate and key |
 | `/etc/smbsearch/install.conf` | the options used, so a bare re-run repeats them |
 | `/etc/systemd/system/smbsearch.service` | the unit, from `server/smbsearch.service` |
+| `<root>/.fav/server.json` | the same parameters on the share, for client detection |
 
 Options (all remembered in `install.conf`):
 
@@ -141,6 +142,41 @@ curl -s --cacert /etc/smbsearch/tls/fav-nas.crt \
 Pass `--host <address>` if you want to narrow the listener to one interface
 (e.g. `--host 127.0.0.1` behind a tunnel). That is a network convenience, not
 authentication — see **Exposure** below.
+
+### Detecting the server from the share
+
+The installer also publishes the same parameters on the share, so a Mac that
+can mount it needs nothing typed by hand:
+
+```
+/mnt/data/.fav/server.json     root:root 0644, directory root:root 0555
+{"version":1,"port":8737,"tls":true,"token":"…","pin":"…",
+ "root":"/mnt/data","mac_root":"/Volumes/data","updated":…}
+```
+
+`Detect from share` in the app reads it, adopts port, TLS, token, pin and index
+root, then confirms with `/health`. The file is written by the installer and
+removed by `--uninstall`; re-running the installer rewrites it, so `--new-token`
+and a regenerated certificate reach clients on the next detect.
+
+Three things worth knowing:
+
+- **The file carries the token.** That is deliberate: the mounted share is the
+  only authenticated channel the two machines share before anything is
+  configured, so the SMB login is what authorises the bootstrap. It gives
+  nobody access they did not already have — anyone who can read `.fav/server.json`
+  can read the whole share — while hosts that cannot mount the share still need
+  the token to reach the port.
+- **The pin arrives in band**, so the anchor is the SMB session (credentials,
+  SMB3 signing/encryption) rather than a fingerprint you copied by hand. If you
+  want out-of-band pinning, delete `"pin"` from the file and paste it once from
+  `/etc/smbsearch/env`; everything else still detects.
+- **It is not indexed.** `<root>/.fav` is skipped by the scanner, the watcher and
+  the live event path, so it never appears in results or in a client's replica.
+
+The directory is root-owned and read-only for SMB users, so a client cannot
+edit what another client will detect; the file has no `host` field because the
+name the share is mounted under is the one that just worked.
 
 ## macOS app (Fav)
 
@@ -421,8 +457,10 @@ gui/$(id -u) ~/Library/LaunchAgents/com.max.fav.plist` to stop that.
 
 **Share to index** (Settings): the mount point is editable and has a `Choose…`
 picker. `Detect from share` reads the volume's remount URL (`smb://user@fileserver/data`)
-to fill host, SMB URL and mount path, then calls `/health` and adopts the
-server's index root — so `/mnt/data` never has to be typed. **Host** takes any
+to fill host, SMB URL and mount path, adopts the token, certificate pin, port and
+index root from `<share>/.fav/server.json` when the server published it, then
+calls `/health` and adopts the root reported there — so `/mnt/data`, the token
+and the fingerprint never have to be typed. **Host** takes any
 address that reaches the NAS — a LAN name (`fileserver`), a LAN IP, a VPN hostname
 or MagicDNS name when you are away. ATS exceptions for local networking and
 `*.ts.net` are already in `Info.plist`.
