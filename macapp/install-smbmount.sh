@@ -151,6 +151,6 @@ if ! launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
 fi
 
 echo "installed $PLIST"
-echo "agent:   reacts to reachability changes for $HOST"
+echo "agent:   reacts to reachability changes for $HOST, plus a 60 s heartbeat"
 echo "log:     /tmp/smbmount.log"
 echo "status:  '$SUPPORT/smbmount.sh' '$SHARE' '$MOUNT' --status"

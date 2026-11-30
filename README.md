@@ -285,13 +285,16 @@ the dead mount is still there.
 
 It is woken by reachability: `smbmountd.sh` keeps a `scutil -W -r <host>` stream
 open and runs the check the moment the network changes, so coming back from a
-Wi-Fi drop is noticed in seconds. There is no timer and nothing else runs.
+Wi-Fi drop is noticed in seconds. There is no separate timer job — the same read
+that waits for the next event gives up after 60 seconds of silence and runs the
+check anyway.
 
-The trade-off is deliberate: a session that dies while the network stays put — a
-rebooted server keeps its route, a wedged session keeps its volume — emits no
-event, so the share waits for the next network change or login. `smbmount.sh`
-`<share> <mount>` run by hand is the escape hatch, and it is the same code the
-agent runs.
+That quiet timeout is what covers a session that dies while the network stays
+put: a rebooted server keeps its route, a wedged session keeps its volume, and
+no reachability event is ever emitted. Without it the share would wait for the
+next network change or login. A beat on a healthy mount costs one `xattr` round
+trip, so the whole cost is one small request a minute and the worst case
+recovery is one beat.
 
 It writes `/tmp/smbmount.log` only when it acts, and refuses to mount over a
 non-empty directory. `smbmount.sh` on its own is still a plain one-shot command:
