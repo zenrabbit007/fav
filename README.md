@@ -55,7 +55,7 @@ this layout behind:
 |---|---|
 | `/opt/smbsearch/smbsearch.py` | the service (replaced on upgrade) |
 | `/var/lib/smbsearch/index.db` | the index, owned by the run user |
-| `/etc/smbsearch/env` | `SMBSEARCH_TOKEN=…`, mode 0600 |
+| `/etc/smbsearch/env` | `SMBSEARCH_TOKEN=…` and `SMBSEARCH_CERT_SHA256=…`, mode 0600 |
 | `/etc/smbsearch/tls/` | self-signed certificate and key |
 | `/etc/smbsearch/install.conf` | the options used, so a bare re-run repeats them |
 | `/etc/systemd/system/smbsearch.service` | the unit, from `server/smbsearch.service` |
@@ -108,15 +108,22 @@ directories it could not watch (`polled_dirs` in `/health`).
 
 ### TLS and the token
 
-TLS is on by default: the installer generates a self-signed certificate and logs
-its SHA-256, which is the value clients pin, so no CA and no keychain install is
-involved. `--no-tls` serves plain HTTP for a loopback-only setup.
+TLS is on by default: the installer generates a self-signed certificate and
+records its SHA-256, which is the value clients pin, so no CA and no keychain
+install is involved. The fingerprint is written to `/etc/smbsearch/env` next to
+the token (and logged at startup), so setting up a client needs one `cat`.
+`--no-tls` serves plain HTTP for a loopback-only setup.
 
 ```sh
 sudo systemctl status smbsearch
+sudo cat /etc/smbsearch/env          # SMBSEARCH_TOKEN=… SMBSEARCH_CERT_SHA256=…
 sudo journalctl -u smbsearch -n 20 | grep -E "listening|sha256"
-sudo cat /etc/smbsearch/env          # SMBSEARCH_TOKEN=...
 ```
+
+The value survives upgrades: a certificate is never regenerated while it
+exists, so re-running the installer writes the same fingerprint. If you delete
+the certificate, the new one has a different fingerprint and every client's pin
+has to be updated.
 
 Every route except `/` requires `X-Token`; without it the server answers
 `403 {"error": "forbidden"}`. A token in the query string is **not** accepted —
@@ -186,7 +193,8 @@ defaults import com.max.fav ~/fav-settings.plist
 
 The token lives in `~/Library/Application Support/Fav/token` (mode `0600`);
 copy it to the same path, or paste it into Settings ▸ Server and let the app
-write it. `sudo cat /etc/smbsearch/env` on the server prints `SMBSEARCH_TOKEN=`.
+write it. `sudo cat /etc/smbsearch/env` on the server prints both
+`SMBSEARCH_TOKEN=` and `SMBSEARCH_CERT_SHA256=`.
 
 **Signing.** Builds are ad-hoc signed (`codesign -s -`), which is all an app
 built on that Mac needs on Apple Silicon; no developer account, no

@@ -157,12 +157,6 @@ if [ -z "$TOKEN" ]; then
   say "generated a new token"
 fi
 
-umask 077
-printf 'SMBSEARCH_TOKEN=%s\n' "$TOKEN" > "$CONF/env"
-chown root:root "$CONF/env"
-chmod 600 "$CONF/env"
-umask 022
-
 if [ "$TLS" -eq 1 ] && [ ! -f "$CONF/tls/fav-nas.crt" ]; then
   say "generating a self-signed certificate"
   SHORT=$(hostname -s 2>/dev/null || hostname)
@@ -184,6 +178,24 @@ if [ "$TLS" -eq 1 ] && [ ! -f "$CONF/tls/fav-nas.crt" ]; then
   chmod 640 "$CONF/tls/fav-nas.key"
   chgrp "$RUN_GROUP" "$CONF/tls/fav-nas.key"
 fi
+
+# The fingerprint goes next to the token so a client can be set up from this
+# file alone, without digging through the journal.
+PIN=""
+if [ "$TLS" -eq 1 ]; then
+  PIN=$(openssl x509 -in "$CONF/tls/fav-nas.crt" -outform DER | openssl dgst -sha256 -r | cut -d' ' -f1)
+fi
+
+umask 077
+{
+  printf 'SMBSEARCH_TOKEN=%s\n' "$TOKEN"
+  if [ -n "$PIN" ]; then
+    printf 'SMBSEARCH_CERT_SHA256=%s\n' "$PIN"
+  fi
+} > "$CONF/env"
+chown root:root "$CONF/env"
+chmod 600 "$CONF/env"
+umask 022
 
 if [ ! -f "$STATE/index.db" ] && [ -f "$LEGACY/index.db" ]; then
   say "copying the existing index (saves a rebuild)"
@@ -272,10 +284,11 @@ echo "  service  systemctl status $NAME"
 echo "  index    $ENTRIES entries in $STATE/index.db"
 echo "  url      $SCHEME://$(hostname -s 2>/dev/null || hostname):$PORT/"
 if [ "$TLS" -eq 1 ]; then
-  PIN=$(openssl x509 -in "$CONF/tls/fav-nas.crt" -outform DER | openssl dgst -sha256 -r | cut -d' ' -f1)
   echo "  pin      $PIN"
 fi
 echo "  token    $TOKEN"
+echo
+echo "  both are in $CONF/env (0600) for later: SMBSEARCH_TOKEN, SMBSEARCH_CERT_SHA256"
 echo
 echo "  Fav: Settings -> Server -> host, port, Use TLS, certificate SHA-256, token."
 echo "  Upgrade: cd <checkout> && git pull && sudo $0"
