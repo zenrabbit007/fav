@@ -7,6 +7,9 @@ func favLog(_ message: String) {
 enum SelfTest {
     static func run(query: String) -> Int32 {
         let settings = Settings.shared
+        // the same adoption the Settings button does, so a 403 can be traced
+        // to a missing share file, a denied volume or a stale token
+        print("share: \(settings.sharePath) · \(settings.adoptPublishedSettings())")
         guard let url = settings.searchURL(for: query) else {
             print("bad url from settings \(settings.host):\(settings.port)")
             return 1

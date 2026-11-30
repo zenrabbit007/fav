@@ -114,6 +114,19 @@ final class Settings: ObservableObject {
         return info
     }
 
+    /// Adopt what the server published on the share, and say what happened so
+    /// the Settings caption can show it.
+    @discardableResult
+    func adoptPublishedSettings() -> String {
+        switch PublishedServer.read(share: sharePath) {
+        case .found(let published):
+            published.adopt(by: self)
+            return published.summary
+        case .unavailable(let note):
+            return note
+        }
+    }
+
     // MARK: - URLs
 
     /// One session for every request, so the certificate pin applies everywhere.
@@ -193,22 +206,37 @@ struct PublishedServer {
     let token: String?
     let serverRoot: String?
 
-    static func read(share: String) -> PublishedServer? {
-        guard !share.isEmpty else { return nil }
+    /// Either the parsed file or the reason there is none: a missing file, a
+    /// denied network volume and a broken file must not all look like silence.
+    enum Lookup {
+        case found(PublishedServer)
+        case unavailable(String)
+    }
+
+    static func read(share: String) -> Lookup {
+        guard !share.isEmpty else { return .unavailable("no mount point set") }
         let url = URL(fileURLWithPath: share)
             .appendingPathComponent(".fav")
             .appendingPathComponent("server.json")
-        guard let data = try? Data(contentsOf: url),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return PublishedServer(
-            host: object["host"] as? String,
-            port: object["port"] as? Int,
-            useTLS: object["tls"] as? Bool,
-            fingerprint: object["pin"] as? String,
-            token: object["token"] as? String,
-            serverRoot: object["root"] as? String
-        )
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .unavailable("no .fav/server.json on the share")
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return .unavailable(".fav/server.json is not a JSON object")
+            }
+            return .found(PublishedServer(
+                host: object["host"] as? String,
+                port: object["port"] as? Int,
+                useTLS: object["tls"] as? Bool,
+                fingerprint: object["pin"] as? String,
+                token: object["token"] as? String,
+                serverRoot: object["root"] as? String
+            ))
+        } catch {
+            return .unavailable("cannot read .fav/server.json: \(error.localizedDescription)")
+        }
     }
 
     /// Anything missing from the file keeps the value already configured.

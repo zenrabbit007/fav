@@ -178,6 +178,13 @@ The directory is root-owned and read-only for SMB users, so a client cannot
 edit what another client will detect; the file has no `host` field because the
 name the share is mounted under is the one that just worked.
 
+The caption under the mount point says which of the two happened — what was
+adopted, or why nothing was (`no .fav/server.json on the share`, an unreadable
+volume, a malformed file) — so a rejected token is not mistaken for a silent
+detect. A whole file that is missing right after the installer wrote it can
+still be served from the SMB client's directory cache; `ls <share>/.fav` or
+remounting clears it.
+
 ## macOS app (Fav)
 
 Native SwiftUI/AppKit app that runs as a **normal Mac app** — Dock icon, standard

@@ -54,7 +54,8 @@ echo "installed $APP"
 
 if [ ! -f "$HOME/Library/Application Support/Fav/token" ]; then
     echo
-    echo "next: Settings (⌘,) -> Server: host, port 8737, Use TLS, certificate"
-    echo "      SHA-256 and token. \`Detect from share\` fills the host and mount"
-    echo "      path from the mounted share."
+    echo "next: Settings (⌘,) -> Share to index -> Detect from share. It reads"
+    echo "      <share>/.fav/server.json for host, port, TLS, token and pin."
+    echo "      Without that file, copy token and certificate SHA-256 from"
+    echo "      /etc/smbsearch/env on the server."
 fi

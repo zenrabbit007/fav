@@ -96,17 +96,15 @@ struct SettingsView: View {
     /// to be told the token, the pin or /mnt/data.
     private func detect() {
         let info = settings.fillFromMount(settings.sharePath)
-        let published = PublishedServer.read(share: settings.sharePath)
-        published?.adopt(by: settings)
+        let published = settings.adoptPublishedSettings()
 
         var parts: [String] = []
         if let name = info.name { parts.append("volume “\(name)”") }
         if let host = info.host { parts.append("server \(host)") }
         if let share = info.shareURL { parts.append(share) }
-        if let published { parts.append(published.summary) }
         mountInfo = parts.isEmpty
             ? "No mounted network volume at that path"
-            : parts.joined(separator: " · ")
+            : (parts + [published]).joined(separator: " · ")
 
         var candidates: [String] = []
         for candidate in [settings.host, info.host ?? ""] where !candidate.isEmpty {
