@@ -929,9 +929,30 @@ STORE: Store
 WATCHER: "Watcher"
 
 
+class Server(ThreadingHTTPServer):
+    """TLS is terminated in the connection thread, never on the listening socket."""
+
+    tls_context: ssl.SSLContext | None = None
+
+    def handle_error(self, request, client_address) -> None:
+        if isinstance(sys.exc_info()[1], (ssl.SSLError, OSError)):
+            return  # a client that stalled or vanished is not a server fault
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "smbsearch/" + VERSION
     protocol_version = "HTTP/1.1"
+    timeout = 60  # drop idle keep-alive sockets instead of parking a thread
+
+    def setup(self) -> None:
+        if self.server.tls_context is not None:
+            # Wrapping the listening socket would run the handshake inside
+            # accept(), so one client that disappears mid-handshake blocks
+            # every later connection until the service is restarted.
+            self.request.settimeout(15)
+            self.request = self.server.tls_context.wrap_socket(self.request, server_side=True)
+        super().setup()
 
     def log_message(self, fmt: str, *args) -> None:  # keep the journal quiet
         if os.environ.get("SMBSEARCH_ACCESS_LOG"):
@@ -1345,10 +1366,9 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ssl.SSLError) as exc:
             parser.error(f"cannot load TLS certificate: {exc}")
 
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    httpd = Server((args.host, args.port), Handler)
     httpd.daemon_threads = True
-    if context is not None:
-        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+    httpd.tls_context = context
     threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
     scheme = "https" if context is not None else "http"
     log(f"listening on {scheme}://{args.host}:{args.port}/")

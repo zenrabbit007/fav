@@ -14,7 +14,7 @@ struct SettingsView: View {
                 TextField("Mount point", text: $settings.sharePath)
                 HStack(spacing: 8) {
                     Button("Choose…") { chooseShare() }
-                    Button("Detect from share") { detect() }
+                    Button(testing ? "Checking…" : "Detect from share") { detect() }
                         .disabled(testing)
                     Spacer()
                 }
@@ -131,6 +131,9 @@ struct SettingsView: View {
             return
         }
         var request = URLRequest(url: url)
+        // a server that stopped answering must not leave the buttons greyed
+        // out for the session's 180 s request timeout
+        request.timeoutInterval = 10
         settings.applyToken(to: &request)
         settings.session.dataTask(with: request) { data, _, error in
             if let data,
