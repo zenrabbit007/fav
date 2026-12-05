@@ -64,13 +64,15 @@ this layout behind:
 Options (all remembered in `install.conf`):
 
 ```sh
-sudo ./server/install.sh --root /mnt/data --map /mnt/data:/Volumes/data \
+sudo ./server/install.sh --root /mnt/data \
     --port 8737 --host 0.0.0.0 --user smbsearch --san DNS:fileserver,IP:192.168.1.10
 ```
 
 - `--root` is the one tree that gets indexed; `smb.conf` is never read.
-- `--map SERVER:CLIENT` rewrites result paths for the client (`--map ""` turns
-  it off).
+- `--map SERVER:CLIENT` rewrites paths in `/search` replies, for a browser or
+  script that expects the mounted path. It is off by default because the mount
+  point belongs to the client, not the server: Fav.app and the `fav` CLI take
+  `server_path` and rewrite it with their own mount point.
 - `--user` defaults to whoever ran `sudo` — the share owner usually has the
   permissions to read it.
 - `--san` adds names/addresses to a newly generated certificate. Every name and
@@ -151,7 +153,7 @@ can mount it needs nothing typed by hand:
 ```
 /mnt/data/.fav/server.json     root:root 0644, directory root:root 0555
 {"version":1,"port":8737,"tls":true,"token":"…","pin":"…",
- "root":"/mnt/data","mac_root":"/Volumes/data","updated":…}
+ "root":"/mnt/data","mac_root":"","updated":…}
 ```
 
 `Detect from share` in the app reads it, adopts port, TLS, token, pin and index
@@ -504,8 +506,10 @@ fav -n 500 report | fzf     # interactive pick
 Environment overrides: `SMBSEARCH_HOST` (fileserver), `SMBSEARCH_PORT` (8737),
 `SMBSEARCH_SCHEME` (https), `SMBSEARCH_CERT` (paths to the NAS certificate for
 `curl --cacert`; the self-signed one is accepted when unset),
-`SMBSEARCH_MAC_ROOT` (`/Volumes/data`), `SMBSEARCH_SHARE` (`smb://user@fileserver/data`),
-`SMBSEARCH_LIMIT` (50), `SMBSEARCH_TOKEN`.
+`SMBSEARCH_MAC_ROOT` (`/Volumes/data`) and `SMBSEARCH_SERVER_ROOT` (`/mnt/data`)
+— results come back as server paths and are rewritten here,
+`SMBSEARCH_SHARE` (`smb://user@fileserver/data`), `SMBSEARCH_LIMIT` (50),
+`SMBSEARCH_TOKEN`.
 
 Query syntax:
 

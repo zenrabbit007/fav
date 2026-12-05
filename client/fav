@@ -89,6 +89,22 @@ request() {
   curl "${args[@]}" ${TLS_ARGS[@]+"${TLS_ARGS[@]}"} "$BASE_URL"
 }
 
+paths() {
+  # The server answers with its own paths; where this Mac mounts the share is a
+  # property of this Mac, so rewrite here instead of asking the server to guess.
+  request json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if "error" in d:
+    sys.exit("fav: " + str(d["error"]))
+srv = sys.argv[1].rstrip("/")
+mac = sys.argv[2].rstrip("/")
+for r in d["results"]:
+    p = r["server_path"]
+    print(mac + p[len(srv):] if p == srv or p.startswith(srv + "/") else p)
+' "$SMBSEARCH_SERVER_ROOT" "$SMBSEARCH_MAC_ROOT"
+}
+
 open_path() {
   local path="$1"
   if [ -e "$path" ]; then
@@ -123,10 +139,10 @@ print(d.get("total", d.get("count", 0)))
 '
     ;;
   print)
-    request plain || exit 1
+    paths || exit 1
     ;;
   open|reveal)
-    out="$(request plain)" || exit 1
+    out="$(paths)" || exit 1
     first="$(printf '%s\n' "$out" | head -n 1)"
     if [ -z "$first" ]; then
       echo "fav: no match for '$QUERY'" >&2

@@ -30,7 +30,7 @@ SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT_DIR=/mnt/data
 PORT=8737
 BIND=0.0.0.0
-MAC_ROOT=/Volumes/data
+MAC_ROOT=
 RUN_USER=${SUDO_USER:-}
 SAN=""
 TOKEN=""
@@ -51,8 +51,9 @@ usage: sudo $0 [options]
   --root PATH          directory tree to index (default $ROOT_DIR)
   --port N             listen port (default $PORT)
   --host ADDR          bind address (default $BIND)
-  --map SERVER:CLIENT  rewrite result paths, e.g. /mnt/data:/Volumes/data;
-                       pass "" to disable the mapping
+  --map SERVER:CLIENT  rewrite result paths in /search replies, e.g.
+                       /mnt/data:/Volumes/data; off by default, because the
+                       mount point is a property of each client
   --user NAME          run as this user (default: whoever ran sudo)
   --san LIST           extra subjectAltName entries for a new certificate,
                        comma separated, e.g. DNS:fileserver,IP:192.168.1.10
