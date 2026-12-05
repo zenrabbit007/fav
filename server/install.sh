@@ -84,6 +84,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# --map takes SERVER:CLIENT but the unit only needs the client half after the
+# root: install.conf keeps whatever was given, so normalise both to CLIENT.
+case "$MAC_ROOT" in
+  "$ROOT_DIR":*) MAC_ROOT="${MAC_ROOT#"$ROOT_DIR":}" ;;
+esac
+
 stop_legacy_user_service() {
   [ -n "$RUN_USER" ] || return 0
   local legacy="/home/$RUN_USER/.config/systemd/user/$NAME.service"
