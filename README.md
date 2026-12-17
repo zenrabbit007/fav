@@ -405,12 +405,18 @@ The list behaves like a Finder window:
 | `Space` | Quick Look; `Space` again or `Esc` closes it, `↑`/`↓` step through the selection |
 | `⌘Y` | Quick Look from the menu |
 | `⌘A` | select every match |
-| `⌘O` / `⇧⌘R` / `⌥⌘C` | open / reveal in Finder / copy path |
+| `⌘O` / `⌘R` / `⌘↩` / `⌥⌘C` | open / reveal in Finder / reveal / copy path |
+| `⌘⌫` | Move to Trash (`trashItem`), with a permanent-delete confirmation when the share has no trash |
+| drag a row | drag the file out to Finder or another app (needs the share mounted) |
+| click a column header | sort by Name, Path, Size or Date Modified; click again to reverse |
 
-Multi-select works with `⌘`-click, `⇧`-click, `⇧↑`/`⇧↓`, and the status bar
-shows how many rows are selected. `⌘C` needs the share mounted at the configured
-Mac root — when it is not, the paths are copied as text instead and the status
-bar says so.
+The result list is a native single-line `NSTableView` — Name, Path, Size and
+Date Modified columns, resizable and persisted. Sorting compares plain
+lower-cased bytes (no natural sort). Multi-select works with `⌘`-click,
+`⇧`-click, `⇧↑`/`⇧↓`, and the status bar shows how many rows are selected;
+`⌥⌘C` copies every selected path, one per line. `⌘C` needs the share mounted at
+the configured Mac root — when it is not, the paths are copied as text instead
+and the status bar says so.
 
 Two caveats worth knowing:
 
@@ -445,6 +451,8 @@ whole index as a compact blob — `(id, parent id, name, is_dir)` for every entr
   the window (⌥⌘Space) syncs immediately, so you never look at stale results.
   A rebuild issues a new `generation` id, and the client silently re-fetches
   the snapshot.
+- **columns and sorting** live in a native `NSTableView`; sorting is done on the
+  library queue (plain byte order), never on the main thread.
 - cache lives in `~/Library/Application Support/Fav/`; if the NAS is unreachable
   the app still searches the last known state.
 
@@ -461,11 +469,14 @@ gui/$(id -u) ~/Library/LaunchAgents/com.max.fav.plist` to stop that.
 | ⌥⌘Space | show/hide the search window (system-wide, no permissions needed) |
 | ⌘, | Settings (also in the Fav menu) |
 | ⌘W / ⌘M / ⌘Q | close (hides) / minimize / quit |
-| type | live search, 50 ms debounce |
+| type | live search on every keystroke (no debounce; the latest query wins if a scan is still running) |
 | ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z | normal text editing (standard Edit menu) |
 | double-click / ⏎ | open the file |
-| context menu | Open, Reveal in Finder, Copy Path |
-| Esc | hide the window |
+| ⌘R / ⌘↩ | reveal in Finder |
+| ⌘⌫ | move selection to Trash (confirms permanent delete when unsupported) |
+| context menu | Open, Quick Look, Reveal in Finder, Copy, Paste, Move Into, Copy Path, Move to Trash |
+| drag | drag results out to Finder or other apps |
+| Esc | hide the window (with the list focused, typing goes back to the search field) |
 
 **Share to index** (Settings): the mount point is editable and has a `Choose…`
 picker. `Detect from share` reads the volume's remount URL (`smb://user@fileserver/data`)
@@ -511,23 +522,32 @@ Environment overrides: `SMBSEARCH_HOST` (fileserver), `SMBSEARCH_PORT` (8737),
 `SMBSEARCH_SHARE` (`smb://user@fileserver/data`), `SMBSEARCH_LIMIT` (50),
 `SMBSEARCH_TOKEN`.
 
-Query syntax:
+Query syntax (the app, the CLI and the server share one grammar):
 
 | Token | Meaning |
 |---|---|
+| `a b` | implicit AND — both terms must match |
+| `a \| b` | OR |
+| `!draft` | NOT — exclude matches (works with filters too, e.g. `!ext:pdf`) |
 | `report` | case-insensitive substring, anywhere in the name |
 | `^report` / `report$` | prefix / suffix |
-| `ext:pdf` | extension |
+| `*.pdf`, `IMG_?` | wildcard match over the whole name (`*` any run, `?` one byte) |
+| `"annual report.pdf"` | exact whole-name match (quotes keep spaces together) |
+| `ext:pdf;docx` | one or more extensions |
+| `audio:` `video:` `pic:` `doc:` `exe:` `folder:` | built-in categories (`folder:` = directories) |
 | `is:dir`, `is:file` | type |
-| `in:folder` | only entries whose directory path contains `folder` |
-| `in:"My Folder/2024"` | same, for names with spaces |
-| `a b` | both terms must match |
+| `in:folder`, `path:folder` | entries whose directory path contains `folder` |
+| `projects/ report`, `projects/report` | slash shorthand: folder scope plus optional name term |
+| `size:>100mb`, `size:<1kb`, `size:=500` | size comparison (b/kb/mb/gb/tb, 1024-based) |
+| `dm:today` `yesterday` `thisweek` `lastweek` `thismonth` `lastmonth` `thisyear` | modification date ranges (local time, weeks start Monday) |
+| `dm:>2026-01-01`, `dm:2026-12-17` | date comparison / exact day |
+| `regex:^report.*pdf`, `regex:"foo bar"` | POSIX extended regular expression over the name |
+| `case:` / `case:off` / `case:REPORT` | switch to case-sensitive matching (`case:REPORT` also searches `REPORT`) |
 
-`in:` matches the **directory** part of the path, case-insensitively, so
-`in:projects/2024` selects that subtree on both the server and the local
-replica. An absolute path is accepted and made relative first:
-`in:/Volumes/data/photo` and `in:/mnt/data/photo` both mean `in:photo`. A query
-may be a scope alone (`in:drivers/tools` lists the subtree).
+`in:`/`path:` and slash terms match the **directory** part of the path, so
+`projects/` selects that subtree on both the server and the local replica. An
+absolute path is accepted and made relative first: `in:/Volumes/data/photo` and
+`in:/mnt/data/photo` both mean `in:photo`. A query may be a scope alone.
 
 A small browser page is served at `/`; it sends no token, so it only works when
 the server runs without one.
@@ -545,15 +565,16 @@ configured; over `--tls-cert` the request must also pass certificate validation
 | Endpoint | Purpose |
 |---|---|
 | `GET /search?q=&limit=&total=1` | server-side search; `total=1` adds the exact match count |
-| `GET /snapshot` | whole index as `FAVSNAP1` binary (gzip), for client replicas |
+| `GET /snapshot` | whole index as `FAVSNAP2` binary (gzip), for client replicas |
 | `GET /changes?since=&generation=` | journal tail; `409` means "take a new snapshot" |
 | `GET /health` | counts, build age, `generation`, `seq`, watcher stats |
 | `GET /` | small browser page |
 
-Snapshot record layout: `u32 id, u32 parent_id, u16 name_len, u8 is_dir` + UTF-8
-name, ordered by id, preceded by `FAVSNAP1` + `u32 header_len` + JSON header
-(`generation`, `seq`, `count`, `root`). Entry ids are dense and stable within a
-generation, which is what lets the client index arrays by id.
+Snapshot record layout: `u32 id, u32 parent_id, u16 name_len, u8 is_dir,
+u64 size, u64 mtime_ns` + UTF-8 name, ordered by id, preceded by `FAVSNAP2` +
+`u32 header_len` + JSON header (`generation`, `seq`, `count`, `root`). Entry ids
+are dense and stable within a generation, which is what lets the client index
+arrays by id. `/changes` ops carry `size` and `mtime_ns` the same way.
 
 ## How it works
 
@@ -577,7 +598,9 @@ generation, which is what lets the client index arrays by id.
 - **Reconcile**: full rebuild on startup if the index is older than 10 minutes,
   every 24 h (`--reconcile-hours`), and after an inotify queue overflow.
 - **Change log**: every `put`/`delete` also appends to `journal(seq, op, eid,
-  pid, name, dir)` in the same transaction. `pid` is the parent *id*, captured
+  pid, name, dir, size, mtime_ns)` in the same transaction. File writes and
+  attribute changes (`IN_CLOSE_WRITE`, `IN_ATTRIB`) refresh size/mtime in place;
+  polled directories compare size/mtime as well as the name. `pid` is the parent *id*, captured
   while the row is written — resolving it later would fail once the parent is
   deleted, and clients rebuild paths from it. Subtree deletes of more than 50
   rows log a single op (clients drop the subtree by parent id). The log is
@@ -597,8 +620,9 @@ directories currently on the polling fallback.
 
 ## Notes and limits
 
-- **Names only** — no content, no metadata, no sizes in the index (adding sizes
-  or mtimes would cost ~4 bytes per entry in the snapshot if you want sorting).
+- **Names + size/mtime, no content** — the index stores name, type, size and
+  modification time (directory size is 0); file contents are not indexed. The
+  metadata adds 16 bytes per entry to the snapshot and replica.
 - **Stale ≤ 10 s** for the polled minority of directories; sub-second elsewhere.
 - **Exposure**: with `--tls-cert` plus a token, the API is encrypted and gated:
   a LAN device without the token gets `403`, and a passive sniffer sees

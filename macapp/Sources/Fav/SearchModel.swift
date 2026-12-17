@@ -11,7 +11,10 @@ final class SearchModel: ObservableObject {
             Library.shared.noteTyping()
         }
     }
-    @Published private(set) var hits: [UInt32] = []
+    @Published private(set) var hits: [UInt32] = [] {
+        didSet { hitsRevision += 1 }
+    }
+    @Published private(set) var hitsRevision = 0
     @Published private(set) var status = ""
     @Published private(set) var busy = false
     /// Every highlighted row. A plain click makes this a single entry; ⌘-click
@@ -32,9 +35,14 @@ final class SearchModel: ObservableObject {
 
     private(set) var selectionIndex: Int?
     private var anchorIndex: Int?
-    private var debounce: DispatchWorkItem?
     private var revision = 0
+    private var sortRevision = 0
+    private var searchInFlight = false
+    private var pendingSearch: String?
     private var rowCache: [UInt32: RowDescriptor] = [:]
+
+    @Published private(set) var sortKey: Replica.SortKey?
+    @Published private(set) var sortAscending = true
 
     init() {
         Library.shared.onReady = { [weak self] in
@@ -66,11 +74,13 @@ final class SearchModel: ObservableObject {
 
     // MARK: - searching
 
+    /// Search on every keystroke. While a scan is in flight, only the latest
+    /// text is remembered and run next, so fast typing never queues stale scans.
     func scheduleSearch() {
-        debounce?.cancel()
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             revision += 1
+            pendingSearch = nil
             hits = []
             selection = nil
             selected = []
@@ -79,36 +89,98 @@ final class SearchModel: ObservableObject {
             busy = false
             return
         }
-        let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor in self?.performSearch(text) }
+        if searchInFlight {
+            pendingSearch = text
+            return
         }
-        debounce = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        performSearch(text)
     }
 
     func performSearch(_ text: String) {
         revision += 1
         let expected = revision
+        searchInFlight = true
         busy = true
         Library.shared.search(text, limit: Settings.shared.limit) { [weak self] hits, elapsed in
-            guard let self, self.revision == expected else { return }
-            self.hits = hits
-            self.busy = false
-            self.rowCache.removeAll(keepingCapacity: true)
-            let noun = hits.count == 1 ? "match" : "matches"
-            self.status =
-                "\(hits.count.formatted()) \(noun) · \(Int(elapsed.rounded())) ms · "
-                + Library.shared.syncNote
-            if let selection = self.selection, hits.contains(selection) {
-                self.selectionIndex = hits.firstIndex(of: selection)
-                self.anchorIndex = self.selectionIndex
-            } else {
-                self.anchorIndex = hits.isEmpty ? nil : 0
-                self.selected = hits.first.map { [$0] } ?? []
-                self.selection = hits.first
-                self.selectionIndex = hits.isEmpty ? nil : 0
+            guard let self else { return }
+            self.searchInFlight = false
+            if self.revision != expected {
+                if let pending = self.pendingSearch, pending == self.query.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    self.pendingSearch = nil
+                    self.performSearch(pending)
+                }
+                return
+            }
+            if let pending = self.pendingSearch {
+                self.pendingSearch = nil
+                if pending != text {
+                    self.performSearch(pending)
+                    return
+                }
+            }
+            self.apply(hits: hits, elapsed: elapsed)
+        }
+    }
+
+    private func apply(hits: [UInt32], elapsed: Double) {
+        self.hits = hits
+        busy = false
+        rowCache.removeAll(keepingCapacity: true)
+        let noun = hits.count == 1 ? "match" : "matches"
+        status =
+            "\(hits.count.formatted()) \(noun) · \(Int(elapsed.rounded())) ms · "
+            + Library.shared.syncNote
+        if let selection, hits.contains(selection) {
+            selectionIndex = hits.firstIndex(of: selection)
+            anchorIndex = selectionIndex
+        } else {
+            anchorIndex = hits.isEmpty ? nil : 0
+            selected = hits.first.map { [$0] } ?? []
+            selection = hits.first
+            selectionIndex = hits.isEmpty ? nil : 0
+        }
+        applySort()
+    }
+
+    // MARK: - sorting
+
+    func setSort(key: Replica.SortKey, ascending: Bool) {
+        if sortKey == key, sortAscending == ascending { return }
+        sortKey = key
+        sortAscending = ascending
+        applySort()
+        status = "\(hits.count.formatted()) matches · sorted by \(key.rawValue)"
+            + " \(ascending ? "↑" : "↓") · " + Library.shared.syncNote
+    }
+
+    private func applySort() {
+        guard let key = sortKey, hits.count > 1 else { return }
+        sortRevision += 1
+        let expectedSort = sortRevision
+        let expectedSearch = revision
+        let snapshot = hits
+        Library.shared.sort(snapshot, by: key, ascending: sortAscending) { [weak self] sorted in
+            guard let self, self.sortRevision == expectedSort, self.revision == expectedSearch
+            else { return }
+            self.hits = sorted
+            if let selection = self.selection {
+                self.selectionIndex = sorted.firstIndex(of: selection)
             }
         }
+    }
+
+    /// Full selection replacement, used by the table when AppKit changes the
+    /// selection (clicks, shift/cmd-click, page keys).
+    func setSelection(_ slots: [UInt32], cursor: UInt32?) {
+        selected = Set(slots)
+        anchorIndex = cursor.flatMap { hits.firstIndex(of: $0) }
+        if let cursor {
+            selection = cursor
+        } else if selection.map({ !selected.contains($0) }) ?? true {
+            selection = slots.first
+        }
+        selectionIndex = selection.flatMap { hits.firstIndex(of: $0) }
+        followPreview()
     }
 
     func row(at index: Int) -> RowDescriptor? {
@@ -211,6 +283,57 @@ final class SearchModel: ObservableObject {
     func copyPath(_ row: RowDescriptor) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(row.path, forType: .string)
+    }
+
+    func copySelectedPaths() {
+        let rows = selectedRows()
+        guard !rows.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(rows.map(\.path).joined(separator: "\n"), forType: .string)
+        status = "Copied \(rows.count) path\(rows.count == 1 ? "" : "s")"
+    }
+
+    /// Move to Trash via Finder's mechanism; when the share does not support
+    /// it, ask before deleting permanently.
+    func trashSelection() {
+        let rows = selectedRows()
+        guard !rows.isEmpty else { return }
+        let urls = rows.map { URL(fileURLWithPath: $0.path) }
+        guard urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            status = "Share not mounted at \(Settings.shared.macRoot) — cannot move to Trash"
+            return
+        }
+        var failed: [URL] = []
+        for url in urls {
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            } catch {
+                failed.append(url)
+            }
+        }
+        let noun = "\(urls.count) item\(urls.count == 1 ? "" : "s")"
+        if failed.isEmpty {
+            status = "Moved \(noun) to Trash"
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "The share does not support the Trash."
+            alert.informativeText =
+                "\(failed.count) item\(failed.count == 1 ? "" : "s") could not be moved to the Trash."
+                + " Delete permanently?"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Delete Permanently")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn {
+                var removed = 0
+                for url in failed where (try? FileManager.default.removeItem(at: url)) != nil {
+                    removed += 1
+                }
+                status = "Deleted \(removed) item\(removed == 1 ? "" : "s") permanently"
+            } else {
+                status = "Left \(failed.count) item\(failed.count == 1 ? "" : "s") in place"
+            }
+        }
+        Task { @MainActor in await refreshAfterTransfer() }
     }
 
     func openSelectedOrFirst() {

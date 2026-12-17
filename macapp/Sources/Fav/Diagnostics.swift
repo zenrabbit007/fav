@@ -46,6 +46,13 @@ enum LibraryTest {
         "in:CERTS ext:crt", "is:dir in:proxy", "in:no-such-folder-xyz",
         "in:\"MSI Afterburner\"", "in:\"MSI Afterburner\" is:dir",
         "in:\"documents/webscrapbook\"",
+        "report | invoice", "report !draft", "!folder:", "folder:",
+        "ext:pdf;docx;jpg", "ext:dmg;iso;pkg", "*.pdf", "IMG_*", "*report*",
+        "\"report\"", "\"report.pdf\"", "size:>1gb", "size:<1kb", "size:>0b !folder:",
+        "dm:today", "dm:thisweek", "dm:lastmonth", "dm:>2020-01-01",
+        "regex:^IMG", "regex:report.*pdf", "case:IMG_", "case:img_",
+        "path:proxy", "proxy/ report", "pic:", "doc:", "exe:", "video:", "audio:",
+        "is:file !ext:pdf !folder:", "a | zzyyx", "foo/ | report ext:pdf",
     ]) -> Int32 {
         Library.shared.start()
         guard wait(until: { Library.shared.ready }, timeout: 120) else {
@@ -181,6 +188,65 @@ enum Bench {
                          samples[samples.count / 2], samples.last ?? 0))
             for slot in sample {
                 if let row = Library.shared.describe(slot) { print("    \(row.path)") }
+            }
+        }
+        return 0
+    }
+}
+
+
+/// `--qtest <snapshot> <query>...`: run queries against a snapshot file with
+/// no server involved (used to check the local parser against the server's).
+enum QueryTest {
+    static func run(path: String, queries: [String]) -> Int32 {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            print("cannot read \(path)")
+            return 1
+        }
+        let replica = Replica()
+        do {
+            try replica.load(data)
+        } catch {
+            print("load error: \(error.localizedDescription)")
+            return 1
+        }
+        replica.compact()
+        print("entries: \(replica.count)")
+        for query in queries {
+            let started = CFAbsoluteTimeGetCurrent()
+            let hits = replica.search(query, limit: 0)
+            let ms = (CFAbsoluteTimeGetCurrent() - started) * 1000
+            print(String(format: "%@ -> %d (%.1f ms)", query as NSString, hits.count, ms))
+            for slot in hits.prefix(8) {
+                if let row = replica.describe(slot) {
+                    print("    \(row.name)  [\(row.folder)] size=\(row.size)")
+                }
+            }
+        }
+        return 0
+    }
+}
+
+
+/// `--qsort <snapshot> <query>`: print the leading rows for each sort key in
+/// both directions (checks sorting without a server or window).
+enum QuerySortTest {
+    static func run(path: String, query: String) -> Int32 {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return 1 }
+        let replica = Replica()
+        do { try replica.load(data) } catch { print("load error: \(error)"); return 1 }
+        replica.compact()
+        let hits = replica.search(query, limit: 0)
+        print("hits:", hits.count)
+        for key in Replica.SortKey.allCases {
+            for ascending in [true, false] {
+                let started = CFAbsoluteTimeGetCurrent()
+                let sorted = replica.sorted(hits, by: key, ascending: ascending)
+                let ms = (CFAbsoluteTimeGetCurrent() - started) * 1000
+                let names = sorted.prefix(5).compactMap { replica.describe($0) }.map { row in
+                    key == .size ? "\(row.name)(\(row.size))" : (key == .mtime ? "\(row.name)(\(row.mtimeNs))" : row.name)
+                }
+                print(String(format: "%@ %@ %.1f ms: %@", key.rawValue, ascending ? "asc" : "desc", ms, names.joined(separator: " | ") as NSString))
             }
         }
         return 0

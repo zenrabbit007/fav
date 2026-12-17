@@ -266,9 +266,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let revealItem = NSMenuItem(
             title: "Reveal in Finder", action: #selector(revealSelection(_:)), keyEquivalent: "r"
         )
-        revealItem.keyEquivalentModifierMask = [.command, .shift]
+        revealItem.keyEquivalentModifierMask = [.command]
         revealItem.target = self
         fileMenu.addItem(revealItem)
+        let trashItem = NSMenuItem(
+            title: "Move to Trash", action: #selector(trashSelection(_:)), keyEquivalent: "\u{8}"
+        )
+        trashItem.keyEquivalentModifierMask = [.command]
+        trashItem.target = self
+        fileMenu.addItem(trashItem)
         let copyPathItem = NSMenuItem(
             title: "Copy Path", action: #selector(copyPathSelection(_:)), keyEquivalent: "c"
         )
@@ -346,8 +352,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func copyPathSelection(_ sender: Any?) {
-        guard let row = model.selectedRow() else { return }
-        model.copyPath(row)
+        model.copySelectedPaths()
+    }
+
+    @objc private func trashSelection(_ sender: Any?) {
+        model.trashSelection()
     }
 
     @objc private func togglePreview(_ sender: Any?) {

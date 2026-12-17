@@ -1,5 +1,20 @@
 import AppKit
 
+if let index = CommandLine.arguments.firstIndex(of: "--qsort") {
+    let rest = Array(CommandLine.arguments.dropFirst(index + 1))
+    guard rest.count >= 2 else { exit(2) }
+    exit(QuerySortTest.run(path: rest[0], query: rest[1]))
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--qtest") {
+    let rest = Array(CommandLine.arguments.dropFirst(index + 1))
+    guard let path = rest.first else {
+        print("usage: Fav --qtest <snapshot> [query...]")
+        exit(2)
+    }
+    exit(QueryTest.run(path: path, queries: Array(rest.dropFirst())))
+}
+
 if let index = CommandLine.arguments.firstIndex(of: "--bench") {
     let rest = CommandLine.arguments.dropFirst(index + 1)
     let repeats = Int(rest.last ?? "") ?? 12

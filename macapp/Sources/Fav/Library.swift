@@ -1,5 +1,32 @@
 import AppKit
+import Darwin
 import Foundation
+
+enum Comparison {
+    case lt, le, gt, ge, eq
+}
+
+/// POSIX extended regex over UTF-8 bytes (case-insensitive by default).
+final class CompiledRegex {
+    private var compiled = regex_t()
+    private let valid: Bool
+
+    init?(pattern: String, ignoreCase: Bool) {
+        var flags = REG_EXTENDED | REG_NOSUB
+        if ignoreCase { flags |= REG_ICASE }
+        valid = regcomp(&compiled, pattern, flags) == 0
+        if !valid { return nil }
+    }
+
+    deinit {
+        if valid { regfree(&compiled) }
+    }
+
+    func matches(_ buffer: UnsafePointer<CChar>) -> Bool {
+        guard valid else { return false }
+        return regexec(&compiled, buffer, 0, nil, 0) == 0
+    }
+}
 
 // MARK: - wire types
 
@@ -17,6 +44,8 @@ struct ChangeOp: Decodable {
     let parent: UInt32?
     let name: String?
     let dir: Bool?
+    let size: UInt64?
+    let mtime_ns: UInt64?
 }
 
 struct ChangeSet: Decodable {
@@ -33,6 +62,10 @@ struct RowDescriptor {
     let isDir: Bool
     let path: String
     let serverPath: String
+    let size: UInt64
+    let mtimeNs: UInt64
+
+    var mtime: Date { Date(timeIntervalSince1970: Double(mtimeNs) / 1_000_000_000) }
 }
 
 enum LibraryError: LocalizedError {
@@ -47,7 +80,7 @@ enum LibraryError: LocalizedError {
 
 // MARK: - replica
 
-/// In-memory copy of the server index: (parent id, name) per entry, nothing else.
+/// In-memory copy of the server index: (parent id, name, metadata) per entry.
 /// Names live in two arenas — lower-cased for matching, original for display —
 /// both kept dense and in slot order whenever `compact()` has run, which is what
 /// makes a query a single `memmem` pass over ~20 MB (~10 ms for 937k names).
@@ -59,23 +92,44 @@ final class Replica {
         var lcLen: UInt16 = 0
         var dispLen: UInt16 = 0
         var flags: UInt8 = 0
+        var size: UInt64 = 0
+        var mtimeNs: UInt64 = 0
 
         var isLive: Bool { flags & 1 != 0 }
         var isDir: Bool { flags & 2 != 0 }
     }
 
-    struct Term {
-        let bytes: [UInt8]
-        let prefix: Bool
-        let suffix: Bool
+    enum SortKey: String, Equatable, CaseIterable {
+        case name
+        case path
+        case size
+        case mtime
+    }
+
+    enum Predicate {
+        case substring([UInt8])
+        case prefix([UInt8])
+        case suffix([UInt8])
+        case exact([UInt8])
+        case glob([UInt8])
+        case regex(CompiledRegex)
+        case ext([[UInt8]])
+        case dir(Bool)
+        case scope([UInt8])
+        case size(Comparison, UInt64)
+        case mtime(lo: UInt64, hi: UInt64)
+        case mtimeCmp(Comparison, UInt64)
+        case never
+    }
+
+    struct Clause {
+        let negated: Bool
+        let predicate: Predicate
     }
 
     struct ParsedQuery {
-        var terms: [Term] = []
-        var ext: String?
-        var dirsOnly: Bool?
-        /// `in:<fragment>`: lowercase bytes of a directory path fragment.
-        var scope: [UInt8]?
+        var groups: [[Clause]] = []
+        var caseSensitive = false
     }
 
     private(set) var generation = ""
@@ -87,6 +141,7 @@ final class Replica {
     private var lcArena: [UInt8] = []
     private var dispArena: [UInt8] = []
     private var denseOffsets: [UInt32] = [0]
+    private var dispOffsets: [UInt32] = [0]
     private var denseSlots: [UInt32] = []
     private var dirty = true
     private var rowCache: [UInt32: RowDescriptor] = [:]
@@ -95,16 +150,16 @@ final class Replica {
     private var childrenStart: [Int32] = []
     private var childrenIds: [UInt32] = []
     private var childrenStale = true
-    private var scopeCache: (key: String, mask: [UInt64])?
+    private var scopeCache: [String: [UInt64]] = [:]
 
     // MARK: snapshot
 
-    /// Parse the `FAVSNAP1` stream: header record then `<IIHB>name` per entry.
+    /// Parse the `FAVSNAP2` stream: header record then `<IIHBQQ>name` per entry.
     @discardableResult
     func load(_ data: Data) throws -> SnapshotMeta {
         let meta: SnapshotMeta = try data.withUnsafeBytes { raw in
             guard raw.count > 16, let origin = raw.baseAddress,
-                  memcmp(origin, "FAVSNAP1", 8) == 0 else {
+                  memcmp(origin, "FAVSNAP2", 8) == 0 else {
                 throw LibraryError.badSnapshot("magic")
             }
             var pointer = origin + 8
@@ -131,12 +186,14 @@ final class Replica {
                     guard let displayBase = displayBuffer.baseAddress,
                           let lowerBase = lowerBuffer.baseAddress else { return }
                     while pointer < end {
-                        guard pointer + 11 <= end else { break }
+                        guard pointer + 27 <= end else { break }
                         let eid = pointer.loadUnaligned(as: UInt32.self)
                         let parentID = pointer.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
                         let length = Int(pointer.loadUnaligned(fromByteOffset: 8, as: UInt16.self))
                         let isDir = pointer.load(fromByteOffset: 10, as: UInt8.self)
-                        pointer += 11
+                        let size = pointer.loadUnaligned(fromByteOffset: 11, as: UInt64.self)
+                        let mtime = pointer.loadUnaligned(fromByteOffset: 19, as: UInt64.self)
+                        pointer += 27
                         guard pointer + length <= end,
                               lowerUsed + length <= lowerCapacity else { break }
                         guard Int(eid) <= meta.count + 1_000_000 else {
@@ -164,6 +221,8 @@ final class Replica {
                         slotTable[Int(eid)].lcStart = UInt32(lowerUsed)
                         slotTable[Int(eid)].lcLen = UInt16(written)
                         slotTable[Int(eid)].flags = 1 | (isDir != 0 ? 2 : 0)
+                        slotTable[Int(eid)].size = size
+                        slotTable[Int(eid)].mtimeNs = mtime
                         displayUsed += length
                         lowerUsed += written
                         pointer += length
@@ -198,7 +257,10 @@ final class Replica {
                 slots[index].flags &= ~1
                 dirty = true
             } else if let name = op.name {
-                setSlot(op.id, parent: op.parent ?? 0, name: name, isDir: op.dir ?? false)
+                setSlot(
+                    op.id, parent: op.parent ?? 0, name: name, isDir: op.dir ?? false,
+                    size: op.size ?? 0, mtimeNs: op.mtime_ns ?? 0
+                )
             }
         }
         if droppedDirectory { cascadeDeletions() }
@@ -216,7 +278,9 @@ final class Replica {
         }
     }
 
-    private func setSlot(_ id: UInt32, parent: UInt32, name: String, isDir: Bool) {
+    private func setSlot(
+        _ id: UInt32, parent: UInt32, name: String, isDir: Bool, size: UInt64, mtimeNs: UInt64
+    ) {
         let index = Int(id)
         guard index > 0 else { return }
         if index >= slots.count {
@@ -231,6 +295,8 @@ final class Replica {
         slot.lcStart = UInt32(lcArena.count)
         slot.lcLen = UInt16(min(lower.count, Int(UInt16.max)))
         slot.flags = 1 | (isDir ? 2 : 0)
+        slot.size = size
+        slot.mtimeNs = mtimeNs
         slots[index] = slot
         dispArena.append(contentsOf: display)
         lcArena.append(contentsOf: lower)
@@ -251,8 +317,10 @@ final class Replica {
         var lower = [UInt8](repeating: 0, count: lowerBytes)
         var display = [UInt8](repeating: 0, count: displayBytes)
         var offsets: [UInt32] = [0]
+        var displayOffsets: [UInt32] = [0]
         var slotsInOrder: [UInt32] = []
         offsets.reserveCapacity(count + 1)
+        displayOffsets.reserveCapacity(count + 1)
         slotsInOrder.reserveCapacity(count)
 
         display.withUnsafeMutableBufferPointer { displayNew in
@@ -283,6 +351,7 @@ final class Replica {
                             displayWrite += displayCount
                             slotsInOrder.append(UInt32(index))
                             offsets.append(UInt32(lowerWrite))
+                            displayOffsets.append(UInt32(displayWrite))
                         }
                     }
                 }
@@ -292,34 +361,61 @@ final class Replica {
         lcArena = lower
         dispArena = display
         denseOffsets = offsets
+        dispOffsets = displayOffsets
         denseSlots = slotsInOrder
         count = slotsInOrder.count
         dirty = false
         rowCache.removeAll(keepingCapacity: true)
         childrenStale = true
-        scopeCache = nil
+        scopeCache.removeAll(keepingCapacity: true)
     }
 
     // MARK: search
 
+    private struct CompiledClause {
+        let negated: Bool
+        let predicate: Predicate
+        let scopeMask: [UInt64]?
+    }
+
     func search(_ text: String, limit: Int) -> [UInt32] {
         if dirty { compact() }
         let parsed = Replica.parse(text)
-        guard !parsed.terms.isEmpty || parsed.ext != nil || parsed.dirsOnly != nil
-            || parsed.scope != nil
-        else {
-            return []
-        }
+        guard !parsed.groups.isEmpty else { return [] }
         let cap = limit > 0 ? limit : Int.max
+
+        var groups: [[CompiledClause]] = []
+        var masks: [[UInt8]: [UInt64]] = [:]
+        for group in parsed.groups {
+            var compiledGroup: [CompiledClause] = []
+            for clause in group {
+                var mask: [UInt64]?
+                if case .scope(let needle) = clause.predicate {
+                    if let cached = masks[needle] {
+                        mask = cached
+                    } else {
+                        let computed = scopeBits(needle)
+                        masks[needle] = computed
+                        mask = computed
+                    }
+                }
+                compiledGroup.append(
+                    CompiledClause(
+                        negated: clause.negated, predicate: clause.predicate, scopeMask: mask
+                    )
+                )
+            }
+            groups.append(compiledGroup)
+        }
+
         var hits: [UInt32] = []
         hits.reserveCapacity(min(cap, 4096))
 
-        if parsed.scope == nil, parsed.terms.count == 1, parsed.ext == nil,
-           parsed.dirsOnly == nil,
-           !parsed.terms[0].prefix, !parsed.terms[0].suffix {
-            let needle = parsed.terms[0].bytes
+        // Single plain substring, case-insensitive: one memmem pass is the fast path.
+        if groups.count == 1, groups[0].count == 1, !groups[0][0].negated,
+           case .substring(let needle) = groups[0][0].predicate, !needle.isEmpty {
             lcArena.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress, !needle.isEmpty else { return }
+                guard let base = raw.baseAddress else { return }
                 var slotIndex = 0
                 var from = 0
                 while from < raw.count, hits.count < cap {
@@ -339,61 +435,187 @@ final class Replica {
             return hits
         }
 
-        let extensionBytes = parsed.ext.map { Array($0.utf8) }
-        let dirsOnly = parsed.dirsOnly
-        let terms = parsed.terms
-        let scope = parsed.scope.map { scopeBits($0) }
-        lcArena.withUnsafeBytes { raw in
+        let arena = parsed.caseSensitive ? dispArena : lcArena
+        let offsets = parsed.caseSensitive ? dispOffsets : denseOffsets
+        var scratch = [CChar](repeating: 0, count: 1024)
+        arena.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
-            for index in 0..<denseSlots.count {
-                let slot = Int(denseSlots[index])
-                if let dirsOnly, slots[slot].isDir != dirsOnly { continue }
-                if let scope, !Replica.isSet(scope, Int(slots[slot].parent)) { continue }
-                let start = base + Int(denseOffsets[index])
-                let length = Int(denseOffsets[index + 1] - denseOffsets[index])
-                if let extensionBytes,
-                   !Replica.hasExtension(start, length, extensionBytes) { continue }
-                var matched = true
-                for term in terms where !Replica.matches(start, length, term) {
-                    matched = false
-                    break
-                }
-                if matched {
-                    hits.append(denseSlots[index])
-                    if hits.count >= cap { return }
+            scratch.withUnsafeMutableBufferPointer { cbuf in
+                guard let cbase = cbuf.baseAddress else { return }
+                for index in 0..<denseSlots.count {
+                    let slot = Int(denseSlots[index])
+                    let start = base + Int(offsets[index])
+                    let length = Int(offsets[index + 1] - offsets[index])
+                    var matched = false
+                    for group in groups {
+                        var all = true
+                        for clause in group {
+                            let result = matches(
+                                clause.predicate, start, length, slot: slot,
+                                scopeMask: clause.scopeMask,
+                                scratch: cbase, scratchCapacity: cbuf.count
+                            )
+                            if clause.negated ? result : !result {
+                                all = false
+                                break
+                            }
+                        }
+                        if all {
+                            matched = true
+                            break
+                        }
+                    }
+                    if matched {
+                        hits.append(denseSlots[index])
+                        if hits.count >= cap { return }
+                    }
                 }
             }
         }
         return hits
     }
 
-    private static func matches(_ start: UnsafeRawPointer, _ length: Int, _ term: Term) -> Bool {
-        let size = term.bytes.count
-        if size == 0 { return true }
-        return term.bytes.withUnsafeBufferPointer { needle in
-            guard let bytes = needle.baseAddress else { return true }
-            if term.prefix && term.suffix {
-                return length == size && memcmp(start, bytes, size) == 0
+    private func matches(
+        _ predicate: Predicate,
+        _ start: UnsafeRawPointer,
+        _ length: Int,
+        slot: Int,
+        scopeMask: [UInt64]?,
+        scratch: UnsafeMutablePointer<CChar>,
+        scratchCapacity: Int
+    ) -> Bool {
+        switch predicate {
+        case .never:
+            return false
+        case .substring(let bytes):
+            return Replica.substringMatch(start, length, bytes)
+        case .prefix(let bytes):
+            guard length >= bytes.count else { return false }
+            return bytes.withUnsafeBufferPointer { needle in
+                guard let base = needle.baseAddress else { return true }
+                return memcmp(start, base, bytes.count) == 0
             }
-            if term.prefix { return length >= size && memcmp(start, bytes, size) == 0 }
-            if term.suffix {
-                return length >= size && memcmp(start + (length - size), bytes, size) == 0
+        case .suffix(let bytes):
+            guard length >= bytes.count else { return false }
+            return bytes.withUnsafeBufferPointer { needle in
+                guard let base = needle.baseAddress else { return true }
+                return memcmp(start + (length - bytes.count), base, bytes.count) == 0
             }
-            return memmem(start, length, bytes, size) != nil
+        case .exact(let bytes):
+            guard length == bytes.count else { return false }
+            return bytes.withUnsafeBufferPointer { needle in
+                guard let base = needle.baseAddress else { return true }
+                return memcmp(start, base, bytes.count) == 0
+            }
+        case .glob(let pattern):
+            return Replica.globMatch(pattern, start, length)
+        case .regex(let regex):
+            guard length < scratchCapacity else { return false }
+            memcpy(scratch, start, length)
+            scratch[length] = 0
+            return regex.matches(scratch)
+        case .ext(let exts):
+            return Replica.matchesExtension(start, length, exts)
+        case .dir(let want):
+            return slots[slot].isDir == want
+        case .scope:
+            guard let scopeMask else { return false }
+            return Replica.isSet(scopeMask, Int(slots[slot].parent))
+        case .size(let op, let value):
+            return Replica.compare(op, slots[slot].size, value)
+        case .mtime(let lo, let hi):
+            let mtime = slots[slot].mtimeNs
+            return mtime >= lo && mtime < hi
+        case .mtimeCmp(let op, let value):
+            return Replica.compare(op, slots[slot].mtimeNs, value)
+        }
+    }
+
+    private static func substringMatch(
+        _ start: UnsafeRawPointer, _ length: Int, _ needle: [UInt8]
+    ) -> Bool {
+        if needle.isEmpty { return true }
+        if needle.count > length { return false }
+        return needle.withUnsafeBufferPointer { n in
+            guard let base = n.baseAddress else { return true }
+            return memmem(start, length, base, n.count) != nil
+        }
+    }
+
+    private static func globMatch(
+        _ pattern: [UInt8], _ start: UnsafeRawPointer, _ length: Int
+    ) -> Bool {
+        let text = start.assumingMemoryBound(to: UInt8.self)
+        var p = 0
+        var t = 0
+        var star = -1
+        var mark = 0
+        while t < length {
+            if p < pattern.count, pattern[p] == 0x3F || pattern[p] == text[t] {
+                p += 1
+                t += 1
+            } else if p < pattern.count, pattern[p] == 0x2A {
+                star = p
+                mark = t
+                p += 1
+            } else if star >= 0 {
+                p = star + 1
+                mark += 1
+                t = mark
+            } else {
+                return false
+            }
+        }
+        while p < pattern.count, pattern[p] == 0x2A { p += 1 }
+        return p == pattern.count
+    }
+
+    private static func matchesExtension(
+        _ start: UnsafeRawPointer, _ length: Int, _ exts: [[UInt8]]
+    ) -> Bool {
+        let text = start.assumingMemoryBound(to: UInt8.self)
+        var dot = length - 1
+        while dot > 0, text[dot] != 0x2E { dot -= 1 }
+        let hasExtension = length > 1 && dot > 0 && text[dot] == 0x2E
+        let extStart = hasExtension ? dot + 1 : length
+        let extLength = length - extStart
+        for ext in exts where ext.count == extLength {
+            var equal = true
+            for offset in 0..<extLength where folded(text[extStart + offset]) != ext[offset] {
+                equal = false
+                break
+            }
+            if equal { return true }
+        }
+        return false
+    }
+
+    private static func folded(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x41 && byte <= 0x5A) ? byte + 32 : byte
+    }
+
+    private static func compare(_ op: Comparison, _ lhs: UInt64, _ rhs: UInt64) -> Bool {
+        switch op {
+        case .lt: return lhs < rhs
+        case .le: return lhs <= rhs
+        case .gt: return lhs > rhs
+        case .ge: return lhs >= rhs
+        case .eq: return lhs == rhs
         }
     }
 
     // MARK: scope
 
-    /// `in:` value → a lowercase, slash-separated fragment. Absolute paths are
-    /// made relative, so either the server or the client path can be pasted.
+    /// `in:`/`path:` and slash terms take a directory fragment; absolute
+    /// paths are made relative, so either the server or the client root can
+    /// be pasted.
     static func normalizeScope(_ value: String) -> String? {
         var text = value.replacingOccurrences(of: "\\", with: "/").lowercased()
         for prefix in [Settings.shared.serverRoot, Settings.shared.macRoot] {
             var root = prefix.lowercased()
             while root.hasSuffix("/") { root.removeLast() }
-            if !root.isEmpty, text.hasPrefix(root + "/") {
-                text = String(text.dropFirst(root.count + 1))
+            if !root.isEmpty, text == root || text.hasPrefix(root + "/") {
+                text = String(text.dropFirst(root.count))
                 break
             }
         }
@@ -402,30 +624,27 @@ final class Replica {
         return joined.isEmpty ? nil : joined
     }
 
-    /// One bit per slot: set when that directory's path contains the fragment.
-    /// Files are matched through their parent, so only directories need a bit.
+    /// One bit per slot: set when that directory's relative path contains
+    /// the fragment. Files match through their parent, so only directories
+    /// need a bit.
     private func scopeBits(_ needle: [UInt8]) -> [UInt64] {
         let key = String(decoding: needle, as: UTF8.self) + "#" + String(seq) + generation
-        if let cached = scopeCache, cached.key == key { return cached.mask }
+        if let cached = scopeCache[key] { return cached }
         if childrenStale { buildChildren() }
 
         var mask = [UInt64](repeating: 0, count: (slots.count + 63) / 64)
-        var macRoot = Settings.shared.macRoot.lowercased()
-        while macRoot.hasSuffix("/") { macRoot.removeLast() }
-        let prefix = Array(macRoot.utf8)
-
-        // Entries with parent 0 live directly under the mount point, which is
-        // exactly how describe() builds their paths.
         for start in 1..<slots.count
         where slots[start].isLive && slots[start].isDir && slots[start].parent == 0 {
-            var buffer = prefix
-            var stack: [(slot: UInt32, end: Int)] = [(UInt32(start), prefix.count)]
+            var buffer: [UInt8] = []
+            var stack: [(slot: UInt32, end: Int)] = [(UInt32(start), 0)]
             while let item = stack.popLast() {
                 buffer.removeSubrange(min(item.end, buffer.count)..<buffer.count)
                 let index = Int(item.slot)
                 buffer.append(0x2F)
                 let nameStart = Int(slots[index].lcStart)
-                buffer.append(contentsOf: lcArena[nameStart..<nameStart + Int(slots[index].lcLen)])
+                buffer.append(
+                    contentsOf: lcArena[nameStart..<nameStart + Int(slots[index].lcLen)]
+                )
                 let inherited = Replica.isSet(mask, Int(slots[index].parent))
                 if inherited || Replica.contains(buffer, needle) {
                     Replica.set(&mask, index)
@@ -436,7 +655,8 @@ final class Replica {
             }
         }
 
-        scopeCache = (key, mask)
+        if scopeCache.count > 8 { scopeCache.removeAll(keepingCapacity: true) }
+        scopeCache[key] = mask
         return mask
     }
 
@@ -460,6 +680,117 @@ final class Replica {
         let word = index / 64
         guard index >= 0, word < mask.count else { return }
         mask[word] |= (1 << UInt64(index % 64))
+    }
+
+    // MARK: sorting
+
+    /// Returns the hits in the requested column order. Name and path compare
+    /// lower-cased bytes (plain lexicographic order, no natural sort) so a
+    /// million rows sort without allocating strings per comparison.
+    func sorted(_ hits: [UInt32], by key: SortKey, ascending: Bool) -> [UInt32] {
+        if dirty { compact() }
+        guard hits.count > 1 else { return hits }
+        func nameCompare(_ a: UnsafePointer<UInt8>, _ aLen: Int, _ b: UnsafePointer<UInt8>, _ bLen: Int) -> Int {
+            let common = min(aLen, bLen)
+            if common > 0 {
+                let result = memcmp(a, b, common)
+                if result != 0 { return result < 0 ? -1 : 1 }
+            }
+            return aLen == bLen ? 0 : (aLen < bLen ? -1 : 1)
+        }
+
+        switch key {
+        case .size, .mtime, .name:
+            return lcArena.withUnsafeBufferPointer { buffer -> [UInt32] in
+                let base = buffer.baseAddress
+                return hits.sorted { lhs, rhs in
+                    let a = slots[Int(lhs)]
+                    let b = slots[Int(rhs)]
+                    let order: Int
+                    if key == .name {
+                        if let base {
+                            order = nameCompare(
+                                base + Int(a.lcStart), Int(a.lcLen),
+                                base + Int(b.lcStart), Int(b.lcLen)
+                            )
+                        } else {
+                            order = 0
+                        }
+                    } else {
+                        let av = key == .size ? a.size : a.mtimeNs
+                        let bv = key == .size ? b.size : b.mtimeNs
+                        order = av == bv ? 0 : (av < bv ? -1 : 1)
+                    }
+                    if order == 0 { return lhs < rhs }
+                    return ascending ? order < 0 : order > 0
+                }
+            }
+        case .path:
+            var folderBySlot: [UInt32: UInt32] = [0: 0]
+            var folderTable: [[UInt8]] = [[]]
+            func folder(of slot: UInt32) -> UInt32 {
+                if let known = folderBySlot[slot] { return known }
+                var chain: [UInt32] = []
+                var current = slot
+                while current != 0, folderBySlot[current] == nil, Int(current) < slots.count {
+                    chain.append(current)
+                    current = slots[Int(current)].parent
+                }
+                var baseID = folderBySlot[current] ?? 0
+                for id in chain.reversed() {
+                    var bytes = folderTable[Int(baseID)]
+                    let slotValue = slots[Int(id)]
+                    if !bytes.isEmpty { bytes.append(0x2F) }
+                    let nameStart = Int(slotValue.lcStart)
+                    bytes.append(contentsOf: lcArena[nameStart..<nameStart + Int(slotValue.lcLen)])
+                    folderTable.append(bytes)
+                    baseID = UInt32(folderTable.count - 1)
+                    folderBySlot[id] = baseID
+                }
+                return baseID
+            }
+            var hitFolders = [UInt32](repeating: 0, count: hits.count)
+            for index in 0..<hits.count {
+                hitFolders[index] = folder(of: slots[Int(hits[index])].parent)
+            }
+            return lcArena.withUnsafeBufferPointer { buffer -> [UInt32] in
+                let base = buffer.baseAddress
+                var order = Array(0..<hits.count)
+                order.sort { left, right in
+                    let leftFolder = folderTable[Int(hitFolders[left])]
+                    let rightFolder = folderTable[Int(hitFolders[right])]
+                    var result = 0
+                    leftFolder.withUnsafeBufferPointer { lf in
+                        rightFolder.withUnsafeBufferPointer { rf in
+                            let lb = lf.baseAddress
+                            let rb = rf.baseAddress
+                            let common = min(leftFolder.count, rightFolder.count)
+                            if common > 0, let lb, let rb {
+                                let cmp = memcmp(lb, rb, common)
+                                if cmp != 0 {
+                                    result = cmp < 0 ? -1 : 1
+                                    return
+                                }
+                            }
+                            if leftFolder.count != rightFolder.count {
+                                result = leftFolder.count < rightFolder.count ? -1 : 1
+                            }
+                        }
+                    }
+                    if result == 0, let base {
+                        let a = slots[Int(hits[left])]
+                        let b = slots[Int(hits[right])]
+                        result = nameCompare(
+                            base + Int(a.lcStart), Int(a.lcLen),
+                            base + Int(b.lcStart), Int(b.lcLen)
+                        )
+                    }
+                    if result == 0 { result = hits[left] < hits[right] ? -1 : 1 }
+                    return ascending ? result < 0 : result > 0
+                }
+                return order.map { hits[$0] }
+            }
+        }
     }
 
     // MARK: adjacency
@@ -490,91 +821,410 @@ final class Replica {
         return Int(childrenStart[base])..<Int(childrenStart[base + 1])
     }
 
-    private static func hasExtension(
-        _ start: UnsafeRawPointer, _ length: Int, _ wanted: [UInt8]
-    ) -> Bool {
-        let bytes = start.assumingMemoryBound(to: UInt8.self)
-        var index = length - 1
-        while index > 0 {
-            if bytes[index] == 0x2E {
-                let size = length - index - 1
-                guard size == wanted.count else { return false }
-                return size == 0 || memcmp(start + index + 1, wanted, size) == 0
-            }
-            index -= 1
-        }
-        return wanted.isEmpty
-    }
-
     static func parse(_ text: String) -> ParsedQuery {
-        var parsed = ParsedQuery()
-        var body = text
-        if let quoted = quotedScope(in: text) {
-            if let scope = Replica.normalizeScope(quoted.inner) {
-                parsed.scope = Array(scope.utf8)
+        var rawGroups: [[RawClause]] = []
+        var current: [RawClause] = []
+        var caseSensitive = false
+        var caseSeen = false
+        for token in scanTokens(text) {
+            if token == "|" {
+                if !current.isEmpty {
+                    rawGroups.append(current)
+                    current = []
+                }
+                continue
             }
-            body.removeSubrange(quoted.outer)
+            let atom = parseAtom(token)
+            if let flag = atom.caseSensitive {
+                caseSensitive = flag
+                caseSeen = true
+            }
+            current.append(contentsOf: atom.clauses)
         }
-        for token in body.split(whereSeparator: { $0.isWhitespace }) {
-            var word = String(token)
-            if let colon = word.firstIndex(of: ":") {
-                let key = word[word.startIndex..<colon].lowercased()
-                var value = String(word[word.index(after: colon)...]).lowercased()
-                if key == "ext" {
-                    if value.hasPrefix(".") { value.removeFirst() }
-                    parsed.ext = value
-                    continue
-                }
-                if key == "is" {
-                    if ["dir", "dirs", "folder"].contains(value) {
-                        parsed.dirsOnly = true
-                        continue
-                    }
-                    if ["file", "files"].contains(value) {
-                        parsed.dirsOnly = false
-                        continue
-                    }
-                }
-                if key == "in" {
-                    if let scope = Replica.normalizeScope(value) {
-                        parsed.scope = Array(scope.utf8)
-                    }
-                    continue
-                }
-            }
-            var prefix = false
-            var suffix = false
-            if word.hasPrefix("^"), word.count > 1 {
-                prefix = true
-                word.removeFirst()
-            }
-            if word.hasSuffix("$"), word.count > 1 {
-                suffix = true
-                word.removeLast()
-            }
-            let lower = word.lowercased()
-            if !lower.isEmpty {
-                parsed.terms.append(Term(bytes: Array(lower.utf8), prefix: prefix, suffix: suffix))
+        if !current.isEmpty { rawGroups.append(current) }
+        guard caseSeen || !rawGroups.isEmpty else { return ParsedQuery() }
+
+        var query = ParsedQuery()
+        query.caseSensitive = caseSensitive
+        query.groups = rawGroups.map { group in
+            group.map { clause in
+                Clause(
+                    negated: clause.negated,
+                    predicate: finalize(clause.predicate, caseSensitive: caseSensitive)
+                )
             }
         }
-        return parsed
+        return query
     }
 
-    /// `in:"My Folder/2024"` — the quoted form survives spaces in folder names.
-    private static func quotedScope(
-        in text: String
-    ) -> (outer: Range<String.Index>, inner: String)? {
-        var searchFrom = text.startIndex
-        while let open = text.range(
-            of: "in:\"", options: .caseInsensitive, range: searchFrom..<text.endIndex
-        ) {
-            let contentStart = open.upperBound
-            if let close = text[contentStart...].firstIndex(of: "\"") {
-                return (open.lowerBound..<text.index(after: close), String(text[contentStart..<close]))
+    private enum RawPredicate {
+        case substring(String)
+        case prefix(String)
+        case suffix(String)
+        case exact(String)
+        case glob(String)
+        case regex(String)
+        case ext([String])
+        case dir(Bool)
+        case scope(String)
+        case size(Comparison, UInt64)
+        case mtime(UInt64, UInt64)
+        case mtimeCmp(Comparison, UInt64)
+        case never
+    }
+
+    private struct RawClause {
+        let negated: Bool
+        let predicate: RawPredicate
+    }
+
+    private struct AtomParse {
+        var clauses: [RawClause] = []
+        var caseSensitive: Bool?
+    }
+
+    private static let categories: [String: [String]] = [
+        "audio": [
+            "mp3", "m4a", "m4b", "aac", "flac", "wav", "aiff", "aif", "ogg", "opus",
+            "wma", "alac", "mid", "midi",
+        ],
+        "video": [
+            "mp4", "m4v", "mkv", "mov", "avi", "wmv", "flv", "webm", "mpg", "mpeg",
+            "ts", "m2ts", "3gp", "ogv",
+        ],
+        "pic": [
+            "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "heif",
+            "raw", "cr2", "cr3", "nef", "arw", "dng", "svg", "psd", "icns", "ico",
+        ],
+        "doc": [
+            "pdf", "doc", "docx", "rtf", "rtfd", "txt", "md", "markdown", "pages",
+            "numbers", "key", "xls", "xlsx", "ppt", "pptx", "csv", "tsv", "json",
+            "xml", "html", "htm", "epub", "mobi", "odt", "ods", "odp", "yaml", "yml",
+            "log",
+        ],
+        "exe": [
+            "exe", "msi", "app", "com", "bat", "cmd", "ps1", "sh", "bash", "zsh",
+            "bin", "run", "deb", "rpm", "dmg", "pkg", "jar", "apk", "dll", "so",
+            "dylib",
+        ],
+    ]
+
+    private static let onValues: Set<String> = ["", "1", "yes", "true", "on"]
+
+    private static func isKnownKey(_ key: String) -> Bool {
+        ["ext", "is", "in", "path", "size", "dm", "regex", "case", "folder"].contains(key)
+            || categories[key] != nil
+    }
+
+    private static func scanTokens(_ text: String) -> [String] {
+        var tokens: [String] = []
+        let chars = Array(text)
+        var index = 0
+        while index < chars.count {
+            let char = chars[index]
+            if char.isWhitespace {
+                index += 1
+                continue
             }
-            searchFrom = open.upperBound
+            if char == "|" {
+                tokens.append("|")
+                index += 1
+                continue
+            }
+            var token = ""
+            var quoted = false
+            while index < chars.count {
+                let current = chars[index]
+                if current == "\"" {
+                    quoted.toggle()
+                    token.append(current)
+                    index += 1
+                } else if !quoted && (current.isWhitespace || current == "|") {
+                    break
+                } else {
+                    token.append(current)
+                    index += 1
+                }
+            }
+            tokens.append(token)
         }
-        return nil
+        return tokens
+    }
+
+    private static func parseAtom(_ atom: String) -> AtomParse {
+        var result = AtomParse()
+        var text = atom
+        var negated = false
+        if text.count > 1, text.hasPrefix("!") {
+            negated = true
+            text.removeFirst()
+        }
+        guard !text.isEmpty else { return result }
+
+        if let colon = text.firstIndex(of: ":"), colon != text.startIndex {
+            let keyPart = String(text[..<colon])
+            let key = keyPart.lowercased()
+            if keyPart.allSatisfy({ $0.isLetter }) && isKnownKey(key) {
+                var value = String(text[text.index(after: colon)...])
+                if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
+                    value.removeFirst()
+                    value.removeLast()
+                }
+                let lowered = value.lowercased()
+                switch key {
+                case "case":
+                    if ["on", "yes", "true", "1"].contains(lowered) {
+                        result.caseSensitive = true
+                    } else if ["off", "no", "false", "0"].contains(lowered) {
+                        result.caseSensitive = false
+                    } else if lowered.isEmpty {
+                        result.caseSensitive = true
+                    } else {
+                        result.caseSensitive = true
+                        result.clauses.append(contentsOf: plainClauses(value, negated: negated))
+                    }
+                case "ext":
+                    let exts = value.split(separator: ";").map { part -> String in
+                        var ext = part.trimmingCharacters(in: .whitespaces).lowercased()
+                        while ext.hasPrefix(".") { ext.removeFirst() }
+                        return ext
+                    }.filter { !$0.isEmpty }
+                    if !exts.isEmpty {
+                        result.clauses.append(RawClause(negated: negated, predicate: .ext(exts)))
+                    }
+                case "is":
+                    if ["dir", "dirs", "folder"].contains(lowered) {
+                        result.clauses.append(RawClause(negated: negated, predicate: .dir(true)))
+                    } else if ["file", "files"].contains(lowered) {
+                        result.clauses.append(RawClause(negated: negated, predicate: .dir(false)))
+                    }
+                case "in", "path":
+                    if let scope = normalizeScope(value) {
+                        result.clauses.append(
+                            RawClause(negated: negated, predicate: .scope(scope))
+                        )
+                    }
+                case "size":
+                    result.clauses.append(
+                        RawClause(negated: negated, predicate: sizePredicate(value))
+                    )
+                case "dm":
+                    result.clauses.append(
+                        RawClause(negated: negated, predicate: mtimePredicate(value))
+                    )
+                case "regex":
+                    if !value.isEmpty {
+                        result.clauses.append(
+                            RawClause(negated: negated, predicate: .regex(value))
+                        )
+                    }
+                case "folder":
+                    if onValues.contains(lowered) {
+                        result.clauses.append(RawClause(negated: negated, predicate: .dir(true)))
+                    }
+                default:
+                    if let exts = categories[key], onValues.contains(lowered) {
+                        result.clauses.append(
+                            RawClause(negated: negated, predicate: .ext(exts))
+                        )
+                    }
+                }
+                return result
+            }
+        }
+
+        if text.count >= 2, text.hasPrefix("\""), text.hasSuffix("\"") {
+            let inner = String(text.dropFirst().dropLast())
+            result.clauses.append(RawClause(negated: negated, predicate: .exact(inner)))
+            return result
+        }
+
+        if text.contains("/") || text.contains("\\") {
+            let path = text.replacingOccurrences(of: "\\", with: "/")
+            if path.hasSuffix("/") {
+                if let scope = normalizeScope(path) {
+                    result.clauses.append(RawClause(negated: negated, predicate: .scope(scope)))
+                }
+            } else {
+                let split = path.split(separator: "/", omittingEmptySubsequences: false)
+                let tail = split.last.map(String.init) ?? ""
+                let head = split.dropLast().joined(separator: "/")
+                if let scope = normalizeScope(head) {
+                    result.clauses.append(RawClause(negated: negated, predicate: .scope(scope)))
+                }
+                if let plain = plainPredicate(tail) {
+                    result.clauses.append(RawClause(negated: negated, predicate: plain))
+                }
+            }
+            return result
+        }
+
+        if let plain = plainPredicate(text) {
+            result.clauses.append(RawClause(negated: negated, predicate: plain))
+        }
+        return result
+    }
+
+    private static func plainClauses(_ text: String, negated: Bool) -> [RawClause] {
+        var value = text
+        var inverse = negated
+        if value.count > 1, value.hasPrefix("!") {
+            inverse.toggle()
+            value.removeFirst()
+        }
+        if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
+            return [
+                RawClause(
+                    negated: inverse, predicate: .exact(String(value.dropFirst().dropLast()))
+                )
+            ]
+        }
+        if let plain = plainPredicate(value) {
+            return [RawClause(negated: inverse, predicate: plain)]
+        }
+        return []
+    }
+
+    private static func plainPredicate(_ text: String) -> RawPredicate? {
+        guard !text.isEmpty else { return nil }
+        if text.contains("*") || text.contains("?") {
+            return .glob(text)
+        }
+        var value = text
+        let prefix = value.hasPrefix("^") && value.count > 1
+        if prefix { value.removeFirst() }
+        let suffix = value.hasSuffix("$") && value.count > 1
+        if suffix { value.removeLast() }
+        guard !value.isEmpty else { return nil }
+        if prefix && suffix { return .exact(value) }
+        if prefix { return .prefix(value) }
+        if suffix { return .suffix(value) }
+        return .substring(value)
+    }
+
+    private static func finalize(_ raw: RawPredicate, caseSensitive: Bool) -> Predicate {
+        func bytes(_ text: String) -> [UInt8] {
+            Array((caseSensitive ? text : text.lowercased()).utf8)
+        }
+        switch raw {
+        case .substring(let text): return .substring(bytes(text))
+        case .prefix(let text): return .prefix(bytes(text))
+        case .suffix(let text): return .suffix(bytes(text))
+        case .exact(let text): return .exact(bytes(text))
+        case .glob(let text): return .glob(bytes(text))
+        case .regex(let pattern):
+            guard let compiled = CompiledRegex(pattern: pattern, ignoreCase: !caseSensitive) else {
+                return .never
+            }
+            return .regex(compiled)
+        case .ext(let exts): return .ext(exts.map { Array($0.utf8) })
+        case .dir(let want): return .dir(want)
+        case .scope(let fragment): return .scope(Array(fragment.utf8))
+        case .size(let op, let value): return .size(op, value)
+        case .mtime(let lo, let hi): return .mtime(lo: lo, hi: hi)
+        case .mtimeCmp(let op, let value): return .mtimeCmp(op, value)
+        case .never: return .never
+        }
+    }
+
+    private static func sizePredicate(_ text: String) -> RawPredicate {
+        var value = text.trimmingCharacters(in: .whitespaces).lowercased()
+        let op: Comparison
+        if value.hasPrefix(">=") {
+            op = .ge
+            value.removeFirst(2)
+        } else if value.hasPrefix("<=") {
+            op = .le
+            value.removeFirst(2)
+        } else if value.hasPrefix(">") {
+            op = .gt
+            value.removeFirst()
+        } else if value.hasPrefix("<") {
+            op = .lt
+            value.removeFirst()
+        } else if value.hasPrefix("=") {
+            op = .eq
+            value.removeFirst()
+        } else {
+            op = .eq
+        }
+        var number = ""
+        var unit = ""
+        for char in value.trimmingCharacters(in: .whitespaces) {
+            if unit.isEmpty && (char.isNumber || (char == "." && !number.isEmpty)) {
+                number.append(char)
+            } else {
+                unit.append(char)
+            }
+        }
+        let units: [String: Double] = [
+            "": 1, "b": 1,
+            "k": 1024, "kb": 1024,
+            "m": 1_048_576, "mb": 1_048_576,
+            "g": 1_073_741_824, "gb": 1_073_741_824,
+            "t": 1_099_511_627_776, "tb": 1_099_511_627_776,
+        ]
+        guard let amount = Double(number), let multiplier = units[unit] else { return .never }
+        return .size(op, UInt64(amount * multiplier))
+    }
+
+    private static func mtimePredicate(_ value: String) -> RawPredicate {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = .current
+        let now = Date()
+        func ns(_ date: Date) -> UInt64 {
+            UInt64(max(0, (date.timeIntervalSince1970 * 1_000_000_000).rounded()))
+        }
+        func day(_ offset: Int) -> Date {
+            calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: now)) ?? now
+        }
+        let lowered = value.lowercased()
+        switch lowered {
+        case "today":
+            return .mtime(ns(day(0)), ns(day(1)))
+        case "yesterday":
+            return .mtime(ns(day(-1)), ns(day(0)))
+        case "thisweek", "lastweek":
+            guard let interval = calendar.dateInterval(of: .weekOfYear, for: now) else {
+                return .never
+            }
+            let shift = lowered == "thisweek" ? 0 : -7
+            let start = calendar.date(byAdding: .day, value: shift, to: interval.start)
+                ?? interval.start
+            let end = calendar.date(byAdding: .day, value: 7, to: start) ?? start
+            return .mtime(ns(start), ns(end))
+        case "thismonth", "lastmonth":
+            let anchor =
+                lowered == "thismonth"
+                ? now : (calendar.date(byAdding: .month, value: -1, to: now) ?? now)
+            guard let interval = calendar.dateInterval(of: .month, for: anchor) else {
+                return .never
+            }
+            return .mtime(ns(interval.start), ns(interval.end))
+        case "thisyear":
+            guard let interval = calendar.dateInterval(of: .year, for: now) else { return .never }
+            return .mtime(ns(interval.start), ns(interval.end))
+        default:
+            break
+        }
+        for op in [">=", "<=", ">", "<"] where lowered.hasPrefix(op) {
+            guard let date = parseDay(String(lowered.dropFirst(op.count)), calendar: calendar)
+            else { return .never }
+            let comparison: Comparison =
+                op == ">=" ? .ge : op == "<=" ? .le : op == ">" ? .gt : .lt
+            return .mtimeCmp(comparison, ns(date))
+        }
+        guard let date = parseDay(lowered, calendar: calendar) else { return .never }
+        let next = calendar.date(byAdding: .day, value: 1, to: date) ?? date
+        return .mtime(ns(date), ns(next))
+    }
+
+    private static func parseDay(_ text: String, calendar: Calendar) -> Date? {
+        let parts = text.split(separator: "-")
+        guard parts.count == 3, let year = Int(parts[0]), let month = Int(parts[1]),
+              let day = Int(parts[2]), (1...12).contains(month), (1...31).contains(day)
+        else { return nil }
+        return calendar.date(from: DateComponents(year: year, month: month, day: day))
     }
 
     // MARK: rows
@@ -609,7 +1259,9 @@ final class Replica {
             folder: folder,
             isDir: slots[index].isDir,
             path: path,
-            serverPath: serverPath
+            serverPath: serverPath,
+            size: slots[index].size,
+            mtimeNs: slots[index].mtimeNs
         )
         rowCache[slotID] = row
         return row
@@ -686,7 +1338,7 @@ final class Library {
     private var scheduledInterval: TimeInterval = 0
     private(set) var lastSync = Date.distantPast
     private(set) var noteText = ""
-    private let formatVersion = "1"
+    private let formatVersion = "2"
 
     /// Main queue callbacks.
     var onReady: (() -> Void)?
@@ -808,6 +1460,20 @@ final class Library {
             let hits = replica.search(text, limit: limit)
             let elapsed = (CFAbsoluteTimeGetCurrent() - started) * 1000
             DispatchQueue.main.async { completion(hits, elapsed) }
+        }
+    }
+
+    func sort(
+        _ hits: [UInt32], by key: Replica.SortKey, ascending: Bool,
+        completion: @escaping ([UInt32]) -> Void
+    ) {
+        queue.async {
+            guard let replica = self.replica else {
+                DispatchQueue.main.async { completion(hits) }
+                return
+            }
+            let sorted = replica.sorted(hits, by: key, ascending: ascending)
+            DispatchQueue.main.async { completion(sorted) }
         }
     }
 

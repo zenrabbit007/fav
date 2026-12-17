@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import datetime
 import hashlib
 import hmac
 import json
@@ -32,7 +33,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 # ---------------------------------------------------------------- inotify ---
 
@@ -40,6 +41,8 @@ IN_CREATE = 0x00000100
 IN_DELETE = 0x00000200
 IN_MOVED_FROM = 0x00000040
 IN_MOVED_TO = 0x00000080
+IN_ATTRIB = 0x00000004
+IN_CLOSE_WRITE = 0x00000008
 IN_DELETE_SELF = 0x00000400
 IN_MOVE_SELF = 0x00000800
 IN_IGNORED = 0x00008000
@@ -52,6 +55,8 @@ WATCH_MASK = (
     | IN_DELETE
     | IN_MOVED_FROM
     | IN_MOVED_TO
+    | IN_ATTRIB
+    | IN_CLOSE_WRITE
     | IN_DELETE_SELF
     | IN_MOVE_SELF
     | IN_ONLYDIR
@@ -81,9 +86,11 @@ CREATE TABLE IF NOT EXISTS entries (
     parent  TEXT NOT NULL,
     name    TEXT NOT NULL,
     name_lc TEXT NOT NULL,
-    ext     TEXT NOT NULL DEFAULT '',
-    is_dir  INTEGER NOT NULL,
-    chars   TEXT
+    ext      TEXT NOT NULL DEFAULT '',
+    is_dir   INTEGER NOT NULL,
+    chars    TEXT,
+    size     INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS entries_name_lc ON entries(name_lc);
 CREATE INDEX IF NOT EXISTS entries_parent ON entries(parent);
@@ -95,12 +102,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS char_names USING fts5(
     chars, content='entries', content_rowid='id', tokenize='unicode61'
 );
 CREATE TABLE IF NOT EXISTS journal (
-    seq    INTEGER PRIMARY KEY AUTOINCREMENT,
-    op     TEXT NOT NULL,
-    eid    INTEGER NOT NULL,
-    pid    INTEGER NOT NULL DEFAULT 0,
-    name   TEXT NOT NULL DEFAULT '',
-    dir    INTEGER NOT NULL DEFAULT 0
+    seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+    op       TEXT NOT NULL,
+    eid      INTEGER NOT NULL,
+    pid      INTEGER NOT NULL DEFAULT 0,
+    name     TEXT NOT NULL DEFAULT '',
+    dir      INTEGER NOT NULL DEFAULT 0,
+    size     INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -128,16 +137,17 @@ END;
 """
 
 INSERT_ENTRY = (
-    "INSERT INTO entries(path, parent, name, name_lc, ext, is_dir, chars) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?)"
+    "INSERT INTO entries(path, parent, name, name_lc, ext, is_dir, chars, size, mtime_ns) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 UPDATE_ENTRY = (
     "UPDATE entries SET path = ?, parent = ?, name = ?, name_lc = ?, ext = ?, "
-    "is_dir = ?, chars = ? WHERE id = ?"
+    "is_dir = ?, chars = ?, size = ?, mtime_ns = ? WHERE id = ?"
 )
-JOURNAL_ENTRY = "INSERT INTO journal(op, eid, pid, name, dir) VALUES (?, ?, ?, ?, ?)"
-
-FILTER_RE = re.compile(r"^(ext|is|in):(.*)$", re.IGNORECASE)
+JOURNAL_ENTRY = (
+    "INSERT INTO journal(op, eid, pid, name, dir, size, mtime_ns) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?)"
+)
 
 # ------------------------------------------------------------------ utils ---
 
@@ -191,7 +201,12 @@ def char_form(name: str) -> str | None:
     return " ".join(name.casefold())
 
 
-def row_for(path: str, is_dir: int) -> tuple:
+def row_for(path: str, is_dir: int, st: os.stat_result | None = None) -> tuple:
+    if st is None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            st = None
     name = os.path.basename(path)
     return (
         path,
@@ -201,6 +216,8 @@ def row_for(path: str, is_dir: int) -> tuple:
         split_ext(name),
         is_dir,
         char_form(name),
+        0 if is_dir else (st.st_size if st is not None else 0),
+        st.st_mtime_ns if st is not None else 0,
     )
 
 
@@ -259,7 +276,7 @@ class Store:
             columns = {row[1] for row in self.conn.execute("PRAGMA table_info(journal)")}
         except sqlite3.Error:
             return
-        if columns and ("dir" not in columns or "pid" not in columns):
+        if columns and not {"dir", "pid", "size", "mtime_ns"} <= columns:
             log("journal layout changed, resetting the change log")
             self.conn.execute("DROP TABLE journal")
             self.conn.execute(
@@ -276,8 +293,8 @@ class Store:
             try:
                 self.conn.execute("SELECT count(*) FROM entries").fetchone()
                 columns = {row[1] for row in self.conn.execute("PRAGMA table_info(entries)")}
-                if "chars" not in columns:
-                    raise sqlite3.DatabaseError("index predates the char index")
+                if "chars" not in columns or "size" not in columns:
+                    raise sqlite3.DatabaseError("index predates the metadata columns")
                 # migrate: add indexes/triggers introduced by newer versions
                 self.conn.executescript(SCHEMA)
                 self.conn.executescript(TRIGGERS)
@@ -330,10 +347,7 @@ class Store:
         on_dir = self.on_dir
         batch: list[tuple] = []
         total = dirs = files = 0
-        sql = (
-            "INSERT INTO entries(path, parent, name, name_lc, ext, is_dir, chars) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)"
-        )
+        sql = INSERT_ENTRY
 
         def flush() -> None:
             nonlocal total
@@ -476,14 +490,19 @@ class Store:
         return row[0] if row else 0
 
     def put(
-        self, conn: sqlite3.Connection, path: str, is_dir: int, pid: int | None = None
+        self,
+        conn: sqlite3.Connection,
+        path: str,
+        is_dir: int,
+        pid: int | None = None,
+        st: os.stat_result | None = None,
     ) -> int:
         """Index one path, reusing its id, and record the change for clients.
 
         The parent id is captured now, not when a client reads the journal: the
         parent may be deleted before then, and clients build their tree from it.
         """
-        values = row_for(path, is_dir)
+        values = row_for(path, is_dir, st)
         row = conn.execute("SELECT id FROM entries WHERE path = ?", (path,)).fetchone()
         if row is None:
             eid = conn.execute(INSERT_ENTRY, values).lastrowid
@@ -494,7 +513,9 @@ class Store:
             op = "u"
         if pid is None:
             pid = self.id_of(conn, values[1])
-        conn.execute(JOURNAL_ENTRY, (op, eid, pid, values[2], is_dir))
+        conn.execute(
+            JOURNAL_ENTRY, (op, eid, pid, values[2], is_dir, values[7], values[8])
+        )
         return eid
 
     def upsert(self, conn: sqlite3.Connection, path: str, pid: int | None = None) -> int:
@@ -506,10 +527,10 @@ class Store:
         except OSError:
             return 0
         if not stat.S_ISDIR(st.st_mode):
-            self.put(conn, path, 0, pid)
+            self.put(conn, path, 0, pid, st)
             return 1
 
-        root_id = self.put(conn, path, 1, pid)
+        root_id = self.put(conn, path, 1, pid, st)
         if self.on_dir is not None:
             self.on_dir(path)
         added = 1
@@ -567,128 +588,415 @@ class Store:
                 actual = {}
                 for entry in scan:
                     try:
-                        actual[entry.name] = 0 if entry.is_symlink() else int(entry.is_dir())
+                        st = entry.stat(follow_symlinks=False)
+                        is_dir = 0 if entry.is_symlink() else int(entry.is_dir())
+                        size = 0 if is_dir else st.st_size
+                        actual[entry.name] = (is_dir, size, st.st_mtime_ns)
                     except OSError:
-                        actual[entry.name] = 0
+                        continue
         except OSError:
             self.delete(conn, path)
             return None
-        known = dict(
-            conn.execute("SELECT name, is_dir FROM entries WHERE parent = ?", (path,))
-        )
+        known = {
+            name: (is_dir, size, mtime)
+            for name, is_dir, size, mtime in conn.execute(
+                "SELECT name, is_dir, size, mtime_ns FROM entries WHERE parent = ?", (path,)
+            )
+        }
         dir_id = self.id_of(conn, path)
         for name in known.keys() - actual.keys():
             self.delete(conn, os.path.join(path, name))
-        for name, is_dir in actual.items():
+        for name, (is_dir, _size, _mtime) in actual.items():
             if name not in known:
                 self.upsert(conn, os.path.join(path, name), dir_id)
-            elif known[name] != is_dir:
+            elif known[name][0] != is_dir:
                 self.delete(conn, os.path.join(path, name))
                 self.upsert(conn, os.path.join(path, name), dir_id)
+            elif known[name] != actual[name]:
+                # metadata-only change: refresh the row in place
+                self.put(conn, os.path.join(path, name), is_dir, dir_id)
         return before
 
 
 # --------------------------------------------------------------- searching ---
 
+# Extension groups for the typed category shorthands (audio:, video:, pic:,
+# doc:, exe:, folder:). Keep in sync with CATEGORIES in Library.swift.
+CATEGORIES = {
+    "audio": {
+        "mp3", "m4a", "m4b", "aac", "flac", "wav", "aiff", "aif", "ogg", "opus",
+        "wma", "alac", "mid", "midi",
+    },
+    "video": {
+        "mp4", "m4v", "mkv", "mov", "avi", "wmv", "flv", "webm", "mpg", "mpeg",
+        "ts", "m2ts", "3gp", "ogv",
+    },
+    "pic": {
+        "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "heif",
+        "raw", "cr2", "cr3", "nef", "arw", "dng", "svg", "psd", "icns", "ico",
+    },
+    "doc": {
+        "pdf", "doc", "docx", "rtf", "rtfd", "txt", "md", "markdown", "pages",
+        "numbers", "key", "xls", "xlsx", "ppt", "pptx", "csv", "tsv", "json",
+        "xml", "html", "htm", "epub", "mobi", "odt", "ods", "odp", "yaml", "yml",
+        "log",
+    },
+    "exe": {
+        "exe", "msi", "app", "com", "bat", "cmd", "ps1", "sh", "bash", "zsh",
+        "bin", "run", "deb", "rpm", "dmg", "pkg", "jar", "apk", "dll", "so",
+        "dylib",
+    },
+}
+
+SIZE_UNITS = {"": 1, "b": 1, "k": 1024, "kb": 1024, "m": 1024**2, "mb": 1024**2,
+              "g": 1024**3, "gb": 1024**3, "t": 1024**4, "tb": 1024**4}
+SIZE_RE = re.compile(r"^(>=|<=|>|<|=)?\s*([0-9]+(?:\.[0-9]+)?)\s*([a-z]*)$")
+
 
 def normalize_scope(value: str) -> str | None:
-    """`in:` takes a directory fragment; absolute paths are made relative so
-    either the server path or the client path can be pasted."""
+    """`in:`/`path:` and slash terms take a directory fragment; absolute
+    paths are made relative so either the server or the client path can be
+    pasted."""
     text = value.replace("\\", "/").lower()
     for prefix in (SERVER_ROOT, MAC_PREFIX):
         prefix = (prefix or "").rstrip("/").lower()
-        if prefix and text.startswith(prefix + "/"):
-            text = text[len(prefix) + 1 :]
+        if prefix and (text == prefix or text.startswith(prefix + "/")):
+            text = text[len(prefix) :]
             break
     text = "/".join(part for part in text.split("/") if part not in ("", "."))
     return text or None
 
 
-QUOTED_IN_RE = re.compile(r'in:"([^"]*)"', re.IGNORECASE)
-
-
-def parse_query(
-    query: str,
-) -> tuple[list[tuple[str, bool, bool]], str | None, int | None, str | None]:
-    terms: list[tuple[str, bool, bool]] = []
-    ext: str | None = None
-    kind: int | None = None
-    scope: str | None = None
-    quoted = QUOTED_IN_RE.search(query)
-    if quoted:
-        scope = normalize_scope(quoted.group(1))
-        query = QUOTED_IN_RE.sub(" ", query)
-    for token in query.split():
-        match = FILTER_RE.match(token)
-        if match:
-            key, value = match.group(1).lower(), match.group(2).lower()
-            if key == "ext":
-                ext = value.lstrip(".")
-            elif key == "in":
-                scope = normalize_scope(value)
-            elif value in ("dir", "dirs", "folder"):
-                kind = 1
-            elif value in ("file", "files"):
-                kind = 0
+def _scan_tokens(query: str) -> list[str]:
+    """Split into `|` and atoms, keeping double quotes together so spaces
+    inside them survive as one token."""
+    tokens: list[str] = []
+    index, size = 0, len(query)
+    while index < size:
+        char = query[index]
+        if char.isspace():
+            index += 1
             continue
-        prefix = token.startswith("^") and len(token) > 1
-        core = token[1:] if prefix else token
-        suffix = core.endswith("$") and len(core) > 1
-        core = core[:-1] if suffix else core
-        core = core.casefold()
-        if core:
-            terms.append((core, prefix, suffix))
-    return terms, ext, kind, scope
+        if char == "|":
+            tokens.append("|")
+            index += 1
+            continue
+        start = index
+        quoted = False
+        while index < size:
+            char = query[index]
+            if char == '"':
+                quoted = not quoted
+                index += 1
+            elif not quoted and (char.isspace() or char == "|"):
+                break
+            else:
+                index += 1
+        tokens.append(query[start:index])
+    return tokens
+
+
+def _day_start(day: datetime.date) -> int:
+    return int(time.mktime(datetime.datetime(day.year, day.month, day.day).timetuple())) * 1_000_000_000
+
+
+def _mtime_predicate(value: str):
+    today = datetime.datetime.now().date()
+    if value == "today":
+        return ("mtime", _day_start(today), _day_start(today + datetime.timedelta(days=1)))
+    if value == "yesterday":
+        start = today - datetime.timedelta(days=1)
+        return ("mtime", _day_start(start), _day_start(today))
+    if value in ("thisweek", "lastweek"):
+        monday = today - datetime.timedelta(days=today.weekday())
+        start = monday if value == "thisweek" else monday - datetime.timedelta(days=7)
+        return ("mtime", _day_start(start), _day_start(start + datetime.timedelta(days=7)))
+    if value in ("thismonth", "lastmonth"):
+        first = today.replace(day=1)
+        if value == "lastmonth":
+            first = (first - datetime.timedelta(days=1)).replace(day=1)
+        following = (first + datetime.timedelta(days=32)).replace(day=1)
+        return ("mtime", _day_start(first), _day_start(following))
+    if value == "thisyear":
+        first = today.replace(month=1, day=1)
+        return ("mtime", _day_start(first), _day_start(first.replace(year=first.year + 1)))
+    for op in (">=", "<=", ">", "<"):
+        if value.startswith(op):
+            try:
+                day = datetime.date.fromisoformat(value[len(op) :])
+            except ValueError:
+                return ("never",)
+            return ("mtime_cmp", op, _day_start(day))
+    try:
+        day = datetime.date.fromisoformat(value)
+    except ValueError:
+        return ("never",)
+    return ("mtime", _day_start(day), _day_start(day + datetime.timedelta(days=1)))
+
+
+def _size_predicate(value: str):
+    match = SIZE_RE.match(value.strip().lower())
+    if not match:
+        return ("never",)
+    op = match.group(1) or "="
+    unit = match.group(3)
+    if unit not in SIZE_UNITS:
+        return ("never",)
+    return ("size", op, int(float(match.group(2)) * SIZE_UNITS[unit]))
+
+
+def _plain_predicate(text: str):
+    if not text:
+        return None
+    if "*" in text or "?" in text:
+        return ("glob", text)
+    prefix = text.startswith("^") and len(text) > 1
+    if prefix:
+        text = text[1:]
+    suffix = text.endswith("$") and len(text) > 1
+    if suffix:
+        text = text[:-1]
+    if not text:
+        return None
+    if prefix and suffix:
+        return ("exact", text)
+    if prefix:
+        return ("prefix", text)
+    if suffix:
+        return ("suffix", text)
+    return ("substr", text)
+
+
+def _plain_clauses(text: str):
+    clauses = []
+    negated = text.startswith("!") and len(text) > 1
+    if negated:
+        text = text[1:]
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        return [(False, ("exact", text[1:-1]))]
+    predicate = _plain_predicate(text)
+    if predicate:
+        clauses.append((negated, predicate))
+    return clauses
+
+
+def _atom_predicates(atom: str):
+    """Turn one atom (`!ext:pdf;docx`, `"My File.txt"`, `projects/report`)
+    into a list of (negated, predicate) clauses and an optional case flag."""
+    clauses = []
+    case_flag = None
+    negated = atom.startswith("!") and len(atom) > 1
+    if negated:
+        atom = atom[1:]
+    if not atom:
+        return clauses, case_flag
+
+    colon = atom.find(":")
+    key = atom[:colon].lower() if colon > 0 and atom[:colon].isalpha() else ""
+    if key in ("ext", "is", "in", "path", "size", "dm", "regex", "case", "folder",
+               *CATEGORIES):
+        value = atom[colon + 1 :]
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        if key == "case":
+            lowered = value.lower()
+            if lowered in ("on", "yes", "true", "1"):
+                case_flag = True
+            elif lowered in ("off", "no", "false", "0"):
+                case_flag = False
+            elif not lowered:
+                case_flag = True
+            else:
+                case_flag = True
+                for negated_inner, predicate in _plain_clauses(value):
+                    clauses.append((negated ^ negated_inner, predicate))
+        elif key == "ext":
+            exts = [part.strip().lstrip(".").lower() for part in value.split(";")]
+            exts = [ext for ext in exts if ext]
+            if exts:
+                clauses.append((negated, ("ext", exts)))
+        elif key == "is":
+            if value in ("dir", "dirs", "folder"):
+                clauses.append((negated, ("dir", True)))
+            elif value in ("file", "files"):
+                clauses.append((negated, ("dir", False)))
+        elif key in ("in", "path"):
+            scope = normalize_scope(value)
+            if scope:
+                clauses.append((negated, ("scope", scope)))
+        elif key in ("size", "dm"):
+            predicate = _size_predicate(value) if key == "size" else _mtime_predicate(value)
+            clauses.append((negated, predicate))
+        elif key == "regex":
+            if value:
+                clauses.append((negated, ("regex", value)))
+        elif key in CATEGORIES:
+            if value.lower() in ("", "1", "yes", "true", "on"):
+                clauses.append((negated, ("ext", sorted(CATEGORIES[key]))))
+        elif key == "folder":
+            if value.lower() in ("", "1", "yes", "true", "on"):
+                clauses.append((negated, ("dir", True)))
+        return clauses, case_flag
+
+    # quoted atom: exact whole-name match
+    if len(atom) >= 2 and atom.startswith('"') and atom.endswith('"'):
+        predicate = ("exact", atom[1:-1])
+        clauses.append((negated, predicate))
+        return clauses, case_flag
+
+    # slash term: folder scope plus optional trailing name term
+    if "/" in atom or "\\" in atom:
+        text = atom.replace("\\", "/")
+        if text.endswith("/"):
+            scope = normalize_scope(text)
+            if scope:
+                clauses.append((negated, ("scope", scope)))
+        else:
+            head, _, tail = text.rpartition("/")
+            scope = normalize_scope(head)
+            if scope:
+                clauses.append((negated, ("scope", scope)))
+            predicate = _plain_predicate(tail)
+            if predicate:
+                clauses.append((negated, predicate))
+        return clauses, case_flag
+
+    predicate = _plain_predicate(atom)
+    if predicate:
+        clauses.append((negated, predicate))
+    return clauses, case_flag
+
+
+def parse_query(query: str):
+    """Returns (groups, case_sensitive): a query is OR of groups, each group
+    is an AND of (negated, predicate) clauses."""
+    groups: list[list[tuple[bool, tuple]]] = []
+    current: list[tuple[bool, tuple]] = []
+    case_sensitive = False
+    for token in _scan_tokens(query):
+        if token == "|":
+            if current:
+                groups.append(current)
+                current = []
+            continue
+        clauses, flag = _atom_predicates(token)
+        if flag is not None:
+            case_sensitive = flag
+        current.extend(clauses)
+    if current:
+        groups.append(current)
+    return groups, case_sensitive
+
+
+def _like_for_glob(pattern: str) -> str:
+    out = []
+    for char in pattern:
+        if char == "*":
+            out.append("%")
+        elif char == "?":
+            out.append("_")
+        elif char in ("%", "_", "\\"):
+            out.append("\\" + char)
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _predicate_sql(predicate: tuple, case_sensitive: bool) -> tuple[str, list]:
+    kind = predicate[0]
+    if kind == "never":
+        return "0", []
+    if kind == "substr":
+        text = predicate[1]
+        if case_sensitive:
+            return "instr(e.name, ?) > 0", [text]
+        if len(text) >= 3:
+            return "e.id IN (SELECT rowid FROM names WHERE names MATCH ?)", [
+                '"' + text.casefold().replace('"', '""') + '"'
+            ]
+        if not text.isascii():
+            return "e.id IN (SELECT rowid FROM char_names WHERE char_names MATCH ?)", [
+                '"' + " ".join(text.casefold()) + '"'
+            ]
+        return "e.name_lc LIKE ? ESCAPE '\\'", ["%" + escape_like(text.casefold()) + "%"]
+    if kind == "prefix":
+        text = predicate[1] if case_sensitive else predicate[1].casefold()
+        column = "e.name" if case_sensitive else "e.name_lc"
+        return f"{column} LIKE ? ESCAPE '\\'", [escape_like(text) + "%"]
+    if kind == "suffix":
+        text = predicate[1] if case_sensitive else predicate[1].casefold()
+        column = "e.name" if case_sensitive else "e.name_lc"
+        return f"{column} LIKE ? ESCAPE '\\'", ["%" + escape_like(text)]
+    if kind == "exact":
+        text = predicate[1] if case_sensitive else predicate[1].casefold()
+        column = "e.name" if case_sensitive else "e.name_lc"
+        return f"{column} = ?", [text]
+    if kind == "glob":
+        pattern = predicate[1] if case_sensitive else predicate[1].casefold()
+        column = "e.name" if case_sensitive else "e.name_lc"
+        return f"{column} LIKE ? ESCAPE '\\'", [_like_for_glob(pattern)]
+    if kind == "regex":
+        return "fav_regex(e.name, ?, ?)", [predicate[1], 0 if case_sensitive else 1]
+    if kind == "ext":
+        exts = predicate[1]
+        placeholders = ",".join("?" for _ in exts)
+        return f"e.ext IN ({placeholders})", list(exts)
+    if kind == "dir":
+        return "e.is_dir = ?", [1 if predicate[1] else 0]
+    if kind == "scope":
+        fragment = predicate[1]
+        root = (SERVER_ROOT or "").rstrip("/").lower()
+        if not root:
+            return "lower(e.parent) LIKE ? ESCAPE '\\'", [
+                "%" + escape_like(fragment) + "%"
+            ]
+        return (
+            "lower(e.parent) LIKE ? ESCAPE '\\' AND substr(lower(e.parent), ?) LIKE ? ESCAPE '\\'",
+            [
+                escape_like(root) + "/%",
+                len(root) + 2,
+                "%" + escape_like(fragment) + "%",
+            ],
+        )
+    if kind == "size":
+        op = predicate[1]
+        return f"e.size {op} ?", [predicate[2]]
+    if kind == "mtime":
+        lo, hi = predicate[1], predicate[2]
+        return "e.mtime_ns >= ? AND e.mtime_ns < ?", [lo, hi]
+    if kind == "mtime_cmp":
+        op = predicate[1]
+        return f"e.mtime_ns {op} ?", [predicate[2]]
+    return "0", []
 
 
 def build_conditions(query: str) -> tuple[list[str], list]:
-    """Each term picks the cheapest index: trigram for >=3 chars, the
-    character index for short non-ASCII (CJK) terms, LIKE for anchored or
-    very short ASCII terms."""
-    terms, ext, kind, scope = parse_query(query)
-
-    filters: list[str] = []
-    filter_args: list = []
-    if scope:
-        # LIKE is case-sensitive here (PRAGMA above), so compare lowercased
-        filters.append("lower(e.parent) LIKE ? ESCAPE '\\'")
-        filter_args.append("%" + escape_like(scope) + "%")
-    if kind is not None:
-        filters.append("e.is_dir = ?")
-        filter_args.append(kind)
-    if ext is not None:
-        filters.append("e.ext = ?")
-        filter_args.append(ext)
-
-    conditions: list[str] = []
+    groups, case_sensitive = parse_query(query)
+    if not groups:
+        return ["0"], []
+    group_sql: list[str] = []
     args: list = []
-    for term, prefix, suffix in terms:
-        if not prefix and not suffix and len(term) >= 3:
-            conditions.append("e.id IN (SELECT rowid FROM names WHERE names MATCH ?)")
-            args.append('"' + term.replace('"', '""') + '"')
-        elif not prefix and not suffix and not term.isascii():
-            conditions.append(
-                "e.id IN (SELECT rowid FROM char_names WHERE char_names MATCH ?)"
-            )
-            args.append('"' + " ".join(term) + '"')
-        else:
-            pattern = escape_like(term)
-            if prefix and suffix:
-                pass
-            elif prefix:
-                pattern += "%"
-            elif suffix:
-                pattern = "%" + pattern
-            else:
-                pattern = "%" + pattern + "%"
-            conditions.append("e.name_lc LIKE ? ESCAPE '\\'")
-            args.append(pattern)
+    for group in groups:
+        clauses: list[str] = []
+        for negated, predicate in group:
+            condition, values = _predicate_sql(predicate, case_sensitive)
+            clauses.append(f"NOT ({condition})" if negated else condition)
+            args.extend(values)
+        group_sql.append("(" + " AND ".join(clauses) + ")")
+    return ["(" + " OR ".join(group_sql) + ")"], args
 
-    conditions.extend(filters)
-    return conditions, args + filter_args
+
+def _fav_regex(value: str | None, pattern: str, ignore_case: int) -> int:
+    if value is None:
+        return 0
+    try:
+        return 1 if re.search(pattern, value, re.IGNORECASE if ignore_case else 0) else 0
+    except re.error:
+        return 0
 
 
 def search(conn: sqlite3.Connection, query: str, limit: int) -> list[tuple]:
+    conn.create_function("fav_regex", 3, _fav_regex)
     conditions, args = build_conditions(query)
     sql = "SELECT e.path, e.name, e.is_dir FROM entries e"
     if conditions:
@@ -699,6 +1007,7 @@ def search(conn: sqlite3.Connection, query: str, limit: int) -> list[tuple]:
 
 
 def count_matches(conn: sqlite3.Connection, query: str) -> int:
+    conn.create_function("fav_regex", 3, _fav_regex)
     conditions, args = build_conditions(query)
     sql = "SELECT count(*) FROM entries e"
     if conditions:
@@ -802,6 +1111,12 @@ class Watcher(threading.Thread):
             path = os.path.join(base, name) if name else base
             if mask & (IN_CREATE | IN_MOVED_TO):
                 applied += self.store.upsert(conn, path)
+            elif mask & (IN_CLOSE_WRITE | IN_ATTRIB) and name:
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                applied += 1 if self.store.put(conn, path, 0 if not stat.S_ISDIR(st.st_mode) else 1, st=st) else 0
             elif mask & (IN_DELETE | IN_MOVED_FROM):
                 applied += self.store.delete(conn, path)
                 if mask & IN_MOVED_FROM:
@@ -1079,10 +1394,11 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, payload)
 
     def _snapshot(self) -> None:
-        """Whole index as a compact binary blob: (id, parent_id, name) per entry.
+        """Whole index as a compact binary blob: (id, parent_id, name, is_dir,
+        size, mtime_ns) per entry.
 
         Clients keep this in memory and answer queries locally, so they need no
-        paths, no sizes and no search index of their own.
+        paths and no search index of their own.
         """
         started = time.perf_counter()
         try:
@@ -1105,20 +1421,22 @@ class Handler(BaseHTTPRequestHandler):
                     "version": VERSION,
                 }
             ).encode("utf-8")
-            body = bytearray(b"FAVSNAP1")
+            body = bytearray(b"FAVSNAP2")
             body += struct.pack("<I", len(header))
             body += header
             skipped = 0
             query = (
-                "SELECT e.id, coalesce(p.id, 0), e.name, e.is_dir FROM entries e "
-                "LEFT JOIN entries p ON p.path = e.parent ORDER BY e.id"
+                "SELECT e.id, coalesce(p.id, 0), e.name, e.is_dir, e.size, e.mtime_ns "
+                "FROM entries e LEFT JOIN entries p ON p.path = e.parent ORDER BY e.id"
             )
-            for eid, parent_id, name, is_dir in conn.execute(query):
+            for eid, parent_id, name, is_dir, size, mtime_ns in conn.execute(query):
                 encoded = name.encode("utf-8", "surrogateescape")
                 if len(encoded) > 0xFFFF:
                     skipped += 1
                     continue
-                body += struct.pack("<IIHB", eid, parent_id, len(encoded), is_dir)
+                body += struct.pack(
+                    "<IIHBQQ", eid, parent_id, len(encoded), is_dir, max(size, 0), max(mtime_ns, 0)
+                )
                 body += encoded
         except sqlite3.Error as exc:
             self._json(500, {"error": str(exc)})
@@ -1176,7 +1494,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             rows = conn.execute(
-                "SELECT seq, op, eid, pid, name, dir FROM journal "
+                "SELECT seq, op, eid, pid, name, dir, size, mtime_ns FROM journal "
                 "WHERE seq > ? ORDER BY seq LIMIT ?",
                 (since, limit),
             ).fetchall()
@@ -1186,7 +1504,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         ops = []
-        for seq, op, eid, pid, name, is_dir in rows:
+        for seq, op, eid, pid, name, is_dir, size, mtime_ns in rows:
             if op == "d":
                 ops.append({"op": "d", "id": eid})
             else:
@@ -1197,6 +1515,8 @@ class Handler(BaseHTTPRequestHandler):
                         "parent": pid,
                         "name": safe_text(name),
                         "dir": bool(is_dir),
+                        "size": max(size, 0),
+                        "mtime_ns": max(mtime_ns, 0),
                     }
                 )
         self._json(
