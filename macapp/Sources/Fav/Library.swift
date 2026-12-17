@@ -141,7 +141,7 @@ final class Replica {
     struct ParsedQuery {
         var groups: [[Clause]] = []
         var caseSensitive = false
-        /// Bit 0 = share, bit 1 = local; `local:` / `share:` narrow it.
+        /// Bit 0 = share, bit 1 = local; `local:` / `smb:` narrow it.
         var sourceMask: UInt8 = 3
     }
 
@@ -1179,7 +1179,7 @@ final class Replica {
 
     private static func isKnownKey(_ key: String) -> Bool {
         ["ext", "is", "in", "path", "size", "dm", "regex", "case", "folder",
-         "local", "share", "smb"].contains(key) || categories[key] != nil
+         "local", "smb"].contains(key) || categories[key] != nil
     }
 
     private static func scanTokens(_ text: String) -> [String] {
@@ -1288,7 +1288,7 @@ final class Replica {
                     if onValues.contains(lowered) {
                         result.clauses.append(RawClause(negated: negated, predicate: .dir(true)))
                     }
-                case "local", "share", "smb":
+                case "local", "smb":
                     let positive = onValues.contains(lowered)
                     let negative = ["off", "no", "false", "0"].contains(lowered)
                     if positive || negative {

@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = SearchModel()
     private var window: NSWindow!
     private var configWindow: NSWindow?
+    private var helpWindow: NSWindow?
     private var settingsWatcher: AnyCancellable?
     private var visibilityObservers: [Any] = []
     private var libraryTarget = ""
@@ -74,6 +75,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 guard let self else { return }
                 self.writeSnapshot(of: self.window, to: path)
+                exit(0)
+            }
+        }
+
+        if let index = CommandLine.arguments.firstIndex(of: "--snapshot-help"),
+           index + 1 < CommandLine.arguments.count {
+            let path = CommandLine.arguments[index + 1]
+            showHelp(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, let window = self.helpWindow else { exit(1) }
+                self.writeSnapshot(of: window, to: path)
                 exit(0)
             }
         }
@@ -350,8 +362,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         windowItem.submenu = windowMenu
 
+        let helpItem = NSMenuItem()
+        mainMenu.addItem(helpItem)
+        let helpMenu = NSMenu(title: "Help")
+        let help = NSMenuItem(
+            title: "Search Syntax, Filters & Shortcuts…",
+            action: #selector(showHelp(_:)),
+            keyEquivalent: "?"
+        )
+        help.keyEquivalentModifierMask = [.command]
+        help.target = self
+        helpMenu.addItem(help)
+        helpItem.submenu = helpMenu
+
         NSApp.mainMenu = mainMenu
         NSApp.windowsMenu = windowMenu
+        NSApp.helpMenu = helpMenu
+    }
+
+    @objc private func showHelp(_ sender: Any?) {
+        if helpWindow == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 660),
+                styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "Fav Help"
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: HelpView())
+            window.center()
+            helpWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        helpWindow?.makeKeyAndOrderFront(nil)
     }
 
     private func applyFirstRunShareDefaults() {

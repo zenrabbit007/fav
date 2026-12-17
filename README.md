@@ -454,9 +454,9 @@ Local and share results are **merged** in one list. The **Source** column shows
 
 | Token | Meaning |
 |---|---|
-| `local:` | local entries only (`!share:` / `smb:off` are equivalent) |
-| `share:` / `smb:` | share entries only (`!local:` is equivalent) |
-| `local: share:` | impossible — no results |
+| `local:` | local Mac entries only (`!smb:` is equivalent) |
+| `smb:` | SMB share entries only (`!local:` is equivalent) |
+| `local: smb:` | impossible — no results |
 
 Heavy/system folders are excluded by default: `~/Library/Caches`,
 `~/Library/Developer`, `~/Library/Logs`, `.git`, `node_modules`, `.venv`,
@@ -517,6 +517,7 @@ gui/$(id -u) ~/Library/LaunchAgents/com.max.fav.plist` to stop that.
 |---|---|
 | ⌥⌘Space | show/hide the search window (system-wide, no permissions needed) |
 | ⌘, | Settings (also in the Fav menu) |
+| ⌘? | Help ▸ Search Syntax, Filters & Shortcuts (also lists every shortcut) |
 | ⌘W / ⌘M / ⌘Q | close (hides) / minimize / quit |
 | type | live search on every keystroke (no debounce; the latest query wins if a scan is still running) |
 | ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z | normal text editing (standard Edit menu) |
@@ -595,7 +596,7 @@ Query syntax (the app, the CLI and the server share one grammar):
 | `dm:>2026-01-01`, `dm:2026-12-17` | date comparison / exact day |
 | `regex:^report.*pdf`, `regex:"foo bar"` | POSIX extended regular expression over the name |
 | `case:` / `case:off` / `case:REPORT` | switch to case-sensitive matching (`case:REPORT` also searches `REPORT`) |
-| `local:` / `share:` / `smb:` | source filter for the merged local + share list (`!local:`, `!share:` invert) |
+| `local:` / `smb:` | source filter for the merged list, matching the Source column (`!local:` = `smb:`, `!smb:` = `local:`) |
 
 `in:`/`path:` and slash terms match the **directory** part of the path, so
 `projects/` selects that subtree on both the server and the local replica. An
