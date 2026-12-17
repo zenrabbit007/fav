@@ -24,6 +24,10 @@ final class Settings: ObservableObject {
         static let limitIsUnlimited = "limitIsUnlimited"
         static let useTLS = "useTLS"
         static let fingerprint = "fingerprint"
+        static let localHome = "localHome"
+        static let localApplications = "localApplications"
+        static let localExternal = "localExternal"
+        static let localWholeDisk = "localWholeDisk"
     }
 
     @Published var host: String { didSet { defaults.set(host, forKey: Keys.host) } }
@@ -38,6 +42,14 @@ final class Settings: ObservableObject {
             guard !token.isEmpty else { return }
             TokenStore.write(token)
         }
+    }
+    @Published var localHome: Bool { didSet { defaults.set(localHome, forKey: Keys.localHome) } }
+    @Published var localApplications: Bool {
+        didSet { defaults.set(localApplications, forKey: Keys.localApplications) }
+    }
+    @Published var localExternal: Bool { didSet { defaults.set(localExternal, forKey: Keys.localExternal) } }
+    @Published var localWholeDisk: Bool {
+        didSet { defaults.set(localWholeDisk, forKey: Keys.localWholeDisk) }
     }
     @Published var limit: Int { didSet { defaults.set(limit, forKey: Keys.limit) } }
     @Published var useTLS: Bool { didSet { defaults.set(useTLS, forKey: Keys.useTLS) } }
@@ -59,6 +71,10 @@ final class Settings: ObservableObject {
         let pinned = defaults.string(forKey: Keys.fingerprint) ?? ""
         fingerprint = pinned
         token = Settings.loadToken()
+        localHome = defaults.bool(forKey: Keys.localHome)
+        localApplications = defaults.bool(forKey: Keys.localApplications)
+        localExternal = defaults.bool(forKey: Keys.localExternal)
+        localWholeDisk = defaults.bool(forKey: Keys.localWholeDisk)
         limit = defaults.object(forKey: Keys.limit) as? Int ?? 0
         if !defaults.bool(forKey: Keys.limitIsUnlimited) {
             // the replica searches locally, so the old 200-row cap is obsolete

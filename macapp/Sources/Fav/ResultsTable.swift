@@ -70,6 +70,7 @@ struct ResultsTable: NSViewRepresentable {
         case "path": return .path
         case "size": return .size
         case "date", "mtime": return .mtime
+        case "source": return .source
         default: return nil
         }
     }
@@ -80,6 +81,7 @@ struct ResultsTable: NSViewRepresentable {
         case .path: return "path"
         case .size: return "size"
         case .mtime: return "date"
+        case .source: return "source"
         }
     }
 
@@ -112,10 +114,11 @@ struct ResultsTable: NSViewRepresentable {
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
 
         let columns: [(String, String, CGFloat, CGFloat)] = [
-            ("name", "Name", 230, 120),
-            ("path", "Path", 270, 100),
-            ("size", "Size", 80, 56),
-            ("date", "Date Modified", 150, 84),
+            ("name", "Name", 210, 110),
+            ("path", "Path", 230, 100),
+            ("source", "Source", 62, 54),
+            ("size", "Size", 75, 56),
+            ("date", "Date Modified", 145, 84),
         ]
         for (identifier, title, width, minWidth) in columns {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
@@ -288,9 +291,15 @@ extension ResultsTable {
                 field.font = .systemFont(ofSize: 12)
                 field.textColor = .secondaryLabelColor
                 field.alignment = .left
+            case "source":
+                field.stringValue = descriptor.source == .local ? "Local" : "SMB"
+                field.font = .systemFont(ofSize: 12, weight: .medium)
+                field.textColor = descriptor.source == .local
+                    ? .systemTeal : .secondaryLabelColor
+                field.alignment = .left
             case "size":
                 field.stringValue =
-                    descriptor.isDir || descriptor.size == 0
+                    descriptor.isDir
                     ? ""
                     : ByteCountFormatter.string(
                         fromByteCount: Int64(min(descriptor.size, UInt64(Int64.max))),

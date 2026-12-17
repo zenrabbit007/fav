@@ -56,6 +56,16 @@ struct SettingsView: View {
                 TextField("SMB URL", text: $settings.shareURL)
             }
 
+            Section("Local Mac index") {
+                Toggle("Home folder (~)", isOn: $settings.localHome)
+                Toggle("/Applications", isOn: $settings.localApplications)
+                Toggle("Local external volumes (/Volumes/*)", isOn: $settings.localExternal)
+                Toggle("Whole system disk (/)", isOn: $settings.localWholeDisk)
+                Text("Local indexing is opt-in and runs while Fav is open. Heavy/system folders are skipped: ~/Library/Caches, ~/Library/Developer, ~/Library/Logs, .git, node_modules, .venv, Time Machine, /System, /private/var, temp folders; a whole-disk scan skips /Volumes. macOS may ask for permission to read Documents, Desktop and Downloads; protected locations need Full Disk Access in System Settings. Results merge with the share — use the Source column or local: / share: in the query to narrow.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Results") {
                 TextField("Max results (0 = no limit)", value: $settings.limit, format: .number.grouping(.never))
                 Text("Searches run against the local copy of the index, so results are shown as they are found.")
@@ -73,7 +83,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 600)
+        .frame(width: 480, height: 720)
         .onChange(of: settings.host) { testResult = "" }
         .onChange(of: settings.port) { testResult = "" }
     }

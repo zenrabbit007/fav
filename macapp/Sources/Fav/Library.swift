@@ -6,6 +6,15 @@ enum Comparison {
     case lt, le, gt, ge, eq
 }
 
+enum EntrySource: String {
+    case share
+    case local
+}
+
+/// Tagged slot ids: local hits carry this bit so both sources share one
+/// `[UInt32]` result list (and the same selection sets).
+let localSlotBit: UInt32 = 0x8000_0000
+
 /// POSIX extended regex over UTF-8 bytes (case-insensitive by default).
 final class CompiledRegex {
     private var compiled = regex_t()
@@ -64,6 +73,7 @@ struct RowDescriptor {
     let serverPath: String
     let size: UInt64
     let mtimeNs: UInt64
+    let source: EntrySource
 
     var mtime: Date { Date(timeIntervalSince1970: Double(mtimeNs) / 1_000_000_000) }
 }
@@ -104,6 +114,7 @@ final class Replica {
         case path
         case size
         case mtime
+        case source
     }
 
     enum Predicate {
@@ -130,12 +141,24 @@ final class Replica {
     struct ParsedQuery {
         var groups: [[Clause]] = []
         var caseSensitive = false
+        /// Bit 0 = share, bit 1 = local; `local:` / `share:` narrow it.
+        var sourceMask: UInt8 = 3
     }
+
+    let displayRoot: String
+    let serverRootPath: String
+    let source: EntrySource
 
     private(set) var generation = ""
     var seq = 0
     private(set) var root = ""
     private(set) var count = 0
+
+    init(displayRoot: String? = nil, serverRoot: String? = nil, source: EntrySource = .share) {
+        self.displayRoot = displayRoot ?? Settings.shared.macRoot
+        self.serverRootPath = serverRoot ?? Settings.shared.serverRoot
+        self.source = source
+    }
 
     private var slots: [Slot] = [Slot()]
     private var lcArena: [UInt8] = []
@@ -701,14 +724,14 @@ final class Replica {
         }
 
         switch key {
-        case .size, .mtime, .name:
+        case .size, .mtime, .name, .source:
             return lcArena.withUnsafeBufferPointer { buffer -> [UInt32] in
                 let base = buffer.baseAddress
                 return hits.sorted { lhs, rhs in
                     let a = slots[Int(lhs)]
                     let b = slots[Int(rhs)]
                     let order: Int
-                    if key == .name {
+                    if key == .name || key == .source {
                         if let base {
                             order = nameCompare(
                                 base + Int(a.lcStart), Int(a.lcLen),
@@ -794,6 +817,244 @@ final class Replica {
         }
     }
 
+    // MARK: local index helpers
+
+    func forEachLive(_ body: (UInt32, UInt32, Bool) -> Void) {
+        for index in 1..<slots.count where slots[index].isLive {
+            body(UInt32(index), slots[index].parent, slots[index].isDir)
+        }
+    }
+
+    func nameString(of slot: UInt32) -> String? {
+        let index = Int(slot)
+        guard index > 0, index < slots.count, slots[index].isLive else { return nil }
+        return name(at: index)
+    }
+
+    func slotInfo(_ slot: UInt32) -> (isDir: Bool, size: UInt64, mtimeNs: UInt64)? {
+        let index = Int(slot)
+        guard index > 0, index < slots.count, slots[index].isLive else { return nil }
+        return (slots[index].isDir, slots[index].size, slots[index].mtimeNs)
+    }
+
+    /// Serialize the live entries back to `FAVSNAP2` for the local cache.
+    func snapshotData() -> Data {
+        if dirty { compact() }
+        let headerDict: [String: Any] = [
+            "generation": "local",
+            "seq": 0,
+            "count": count,
+            "root": "/",
+            "version": "local",
+        ]
+        let header = (try? JSONSerialization.data(withJSONObject: headerDict)) ?? Data("{}".utf8)
+        var data = Data()
+        data.reserveCapacity(8 + 4 + header.count + count * 48)
+        data.append(contentsOf: Array("FAVSNAP2".utf8))
+        Replica.appendLE32(&data, UInt32(header.count))
+        data.append(header)
+        dispArena.withUnsafeBufferPointer { names in
+            guard let base = names.baseAddress else { return }
+            for index in 1..<slots.count where slots[index].isLive {
+                let slot = slots[index]
+                let nameLen = Int(slot.dispLen)
+                Replica.appendLE32(&data, UInt32(index))
+                Replica.appendLE32(&data, slot.parent)
+                Replica.appendLE16(&data, UInt16(nameLen))
+                data.append(slot.isDir ? 1 : 0)
+                Replica.appendLE64(&data, slot.size)
+                Replica.appendLE64(&data, slot.mtimeNs)
+                if nameLen > 0 {
+                    data.append(base.advanced(by: Int(slot.dispStart)), count: nameLen)
+                }
+            }
+        }
+        return data
+    }
+
+    private static func appendLE32(_ data: inout Data, _ value: UInt32) {
+        var little = value.littleEndian
+        withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendLE16(_ data: inout Data, _ value: UInt16) {
+        var little = value.littleEndian
+        withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendLE64(_ data: inout Data, _ value: UInt64) {
+        var little = value.littleEndian
+        withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
+
+    // MARK: merged sorting (share + local)
+
+    private static func compareRaw(
+        _ a: UnsafePointer<UInt8>, _ aLen: Int, _ b: UnsafePointer<UInt8>, _ bLen: Int
+    ) -> Int {
+        let common = min(aLen, bLen)
+        if common > 0 {
+            let result = memcmp(a, b, common)
+            if result != 0 { return result < 0 ? -1 : 1 }
+        }
+        return aLen == bLen ? 0 : (aLen < bLen ? -1 : 1)
+    }
+
+    private static func folderBytes(_ replica: Replica, parent: UInt32) -> [UInt8] {
+        var chain: [UInt32] = []
+        var current = parent
+        var depth = 0
+        while current != 0, Int(current) < replica.slots.count, depth < 128 {
+            chain.append(current)
+            current = replica.slots[Int(current)].parent
+            depth += 1
+        }
+        var root = replica.displayRoot.lowercased()
+        while root.count > 1 && root.hasSuffix("/") { root.removeLast() }
+        var bytes: [UInt8] = []
+        if root != "/" && !root.isEmpty { bytes.append(contentsOf: root.utf8) }
+        for id in chain.reversed() {
+            let slot = replica.slots[Int(id)]
+            bytes.append(0x2F)
+            let start = Int(slot.lcStart)
+            bytes.append(contentsOf: replica.lcArena[start..<start + Int(slot.lcLen)])
+        }
+        if bytes.isEmpty { bytes.append(0x2F) }
+        return bytes
+    }
+
+    /// Sorts tagged hits that may come from both replicas.
+    static func mergedSort(
+        share: Replica?, local: Replica?, hits: [UInt32], key: SortKey, ascending: Bool
+    ) -> [UInt32] {
+        guard !hits.isEmpty else { return hits }
+        if key == .source {
+            let localPart = hits.filter { $0 & localSlotBit != 0 }
+            let sharePart = hits.filter { $0 & localSlotBit == 0 }
+            let sortedLocal =
+                local?.sorted(localPart.map { $0 & ~localSlotBit }, by: .name, ascending: ascending)
+                .map { $0 | localSlotBit } ?? []
+            let sortedShare = share?.sorted(sharePart, by: .name, ascending: ascending) ?? []
+            return ascending ? sortedLocal + sortedShare : sortedShare + sortedLocal
+        }
+        let onlyLocal = hits.allSatisfy { $0 & localSlotBit != 0 }
+        let onlyShare = hits.allSatisfy { $0 & localSlotBit == 0 }
+        if onlyShare, let share { return share.sorted(hits, by: key, ascending: ascending) }
+        if onlyLocal, let local {
+            return local.sorted(hits.map { $0 & ~localSlotBit }, by: key, ascending: ascending)
+                .map { $0 | localSlotBit }
+        }
+        guard let share, let local else {
+            return share?.sorted(hits.filter { $0 & localSlotBit == 0 }, by: key, ascending: ascending)
+                ?? []
+        }
+        if share.dirty { share.compact() }
+        if local.dirty { local.compact() }
+
+        func slotFor(_ tagged: UInt32) -> (Replica, Slot) {
+            let isLocal = tagged & localSlotBit != 0
+            let replica = isLocal ? local : share
+            return (replica, replica.slots[Int(tagged & ~localSlotBit)])
+        }
+
+        if key == .size || key == .mtime {
+            var values = [UInt64](repeating: 0, count: hits.count)
+            for (index, hit) in hits.enumerated() {
+                let (_, slot) = slotFor(hit)
+                values[index] = key == .size ? slot.size : slot.mtimeNs
+            }
+            var order = Array(0..<hits.count)
+            order.sort { left, right in
+                if values[left] != values[right] {
+                    return ascending ? values[left] < values[right] : values[left] > values[right]
+                }
+                return hits[left] < hits[right]
+            }
+            return order.map { hits[$0] }
+        }
+
+        var nameArena: [UInt8] = []
+        nameArena.reserveCapacity(hits.count * 24)
+        var nameOffsets = [UInt32](repeating: 0, count: hits.count + 1)
+        for (index, hit) in hits.enumerated() {
+            let (replica, slot) = slotFor(hit)
+            let start = Int(slot.lcStart)
+            nameArena.append(contentsOf: replica.lcArena[start..<start + Int(slot.lcLen)])
+            nameOffsets[index + 1] = UInt32(nameArena.count)
+        }
+
+        if key == .name {
+            let order = nameArena.withUnsafeBufferPointer { buffer -> [Int] in
+                guard let base = buffer.baseAddress else { return Array(0..<hits.count) }
+                var order = Array(0..<hits.count)
+                order.sort { left, right in
+                    let aStart = Int(nameOffsets[left])
+                    let aLen = Int(nameOffsets[left + 1]) - aStart
+                    let bStart = Int(nameOffsets[right])
+                    let bLen = Int(nameOffsets[right + 1]) - bStart
+                    let cmp = compareRaw(
+                        base + aStart, aLen, base + bStart, bLen
+                    )
+                    if cmp != 0 { return ascending ? cmp < 0 : cmp > 0 }
+                    return hits[left] < hits[right]
+                }
+                return order
+            }
+            return order.map { hits[$0] }
+        }
+
+        // .path: compare full displayed folder first, then name.
+        var folderArena: [UInt8] = []
+        var folderOffsets: [UInt32] = [0]
+        var folderIndexByKey: [UInt32: UInt32] = [:]
+        var hitFolder = [UInt32](repeating: 0, count: hits.count)
+        for (index, hit) in hits.enumerated() {
+            let isLocal = hit & localSlotBit != 0
+            let replica = isLocal ? local : share
+            let slot = replica.slots[Int(hit & ~localSlotBit)]
+            let key = isLocal ? (slot.parent | localSlotBit) : slot.parent
+            if let known = folderIndexByKey[key] {
+                hitFolder[index] = known
+                continue
+            }
+            let bytes = folderBytes(replica, parent: slot.parent)
+            folderArena.append(contentsOf: bytes)
+            let folderIndex = UInt32(folderOffsets.count - 1)
+            folderOffsets.append(UInt32(folderArena.count))
+            folderIndexByKey[key] = folderIndex
+            hitFolder[index] = folderIndex
+        }
+        let order = folderArena.withUnsafeBufferPointer { folderBuffer -> [Int] in
+            nameArena.withUnsafeBufferPointer { nameBuffer -> [Int] in
+                guard let fbase = folderBuffer.baseAddress, let nbase = nameBuffer.baseAddress
+                else { return Array(0..<hits.count) }
+                var order = Array(0..<hits.count)
+                order.sort { left, right in
+                    let lf = Int(hitFolder[left])
+                    let rf = Int(hitFolder[right])
+                    let lfStart = Int(folderOffsets[lf])
+                    let lfLen = Int(folderOffsets[lf + 1]) - lfStart
+                    let rfStart = Int(folderOffsets[rf])
+                    let rfLen = Int(folderOffsets[rf + 1]) - rfStart
+                    var cmp = compareRaw(
+                        fbase + lfStart, lfLen, fbase + rfStart, rfLen
+                    )
+                    if cmp == 0 {
+                        let lnStart = Int(nameOffsets[left])
+                        let lnLen = Int(nameOffsets[left + 1]) - lnStart
+                        let rnStart = Int(nameOffsets[right])
+                        let rnLen = Int(nameOffsets[right + 1]) - rnStart
+                        cmp = compareRaw(nbase + lnStart, lnLen, nbase + rnStart, rnLen)
+                    }
+                    if cmp != 0 { return ascending ? cmp < 0 : cmp > 0 }
+                    return hits[left] < hits[right]
+                }
+                return order
+            }
+        }
+        return order.map { hits[$0] }
+    }
+
     // MARK: adjacency
 
     private func buildChildren() {
@@ -827,6 +1088,7 @@ final class Replica {
         var current: [RawClause] = []
         var caseSensitive = false
         var caseSeen = false
+        var sourceMask: UInt8 = 3
         for token in scanTokens(text) {
             if token == "|" {
                 if !current.isEmpty {
@@ -840,13 +1102,15 @@ final class Replica {
                 caseSensitive = flag
                 caseSeen = true
             }
+            if let mask = atom.sourceMask { sourceMask &= mask }
             current.append(contentsOf: atom.clauses)
         }
         if !current.isEmpty { rawGroups.append(current) }
-        guard caseSeen || !rawGroups.isEmpty else { return ParsedQuery() }
+        guard caseSeen || !rawGroups.isEmpty || sourceMask != 3 else { return ParsedQuery() }
 
         var query = ParsedQuery()
         query.caseSensitive = caseSensitive
+        query.sourceMask = sourceMask
         query.groups = rawGroups.map { group in
             group.map { clause in
                 Clause(
@@ -882,6 +1146,7 @@ final class Replica {
     private struct AtomParse {
         var clauses: [RawClause] = []
         var caseSensitive: Bool?
+        var sourceMask: UInt8?
     }
 
     private static let categories: [String: [String]] = [
@@ -913,8 +1178,8 @@ final class Replica {
     private static let onValues: Set<String> = ["", "1", "yes", "true", "on"]
 
     private static func isKnownKey(_ key: String) -> Bool {
-        ["ext", "is", "in", "path", "size", "dm", "regex", "case", "folder"].contains(key)
-            || categories[key] != nil
+        ["ext", "is", "in", "path", "size", "dm", "regex", "case", "folder",
+         "local", "share", "smb"].contains(key) || categories[key] != nil
     }
 
     private static func scanTokens(_ text: String) -> [String] {
@@ -1022,6 +1287,15 @@ final class Replica {
                 case "folder":
                     if onValues.contains(lowered) {
                         result.clauses.append(RawClause(negated: negated, predicate: .dir(true)))
+                    }
+                case "local", "share", "smb":
+                    let positive = onValues.contains(lowered)
+                    let negative = ["off", "no", "false", "0"].contains(lowered)
+                    if positive || negative {
+                        let exclude = negated != negative
+                        let isLocal = key == "local"
+                        let keepLocal = isLocal ? !exclude : exclude
+                        result.sourceMask = keepLocal ? 2 : 1
                     }
                 default:
                     if let exts = categories[key], onValues.contains(lowered) {
@@ -1246,11 +1520,16 @@ final class Replica {
         }
         guard let name = chain.first else { return nil }
         let relative = chain.dropFirst().reversed().joined(separator: "/")
-        let macRoot = Settings.shared.macRoot
-        let serverRoot = Settings.shared.serverRoot
+        let macRoot = displayRoot
+        let serverRoot = serverRootPath
         let trimmedRoot = macRoot.hasSuffix("/") ? String(macRoot.dropLast()) : macRoot
         let trimmedServer = serverRoot.hasSuffix("/") ? String(serverRoot.dropLast()) : serverRoot
-        let folder = relative.isEmpty ? trimmedRoot : trimmedRoot + "/" + relative
+        let folder: String
+        if relative.isEmpty {
+            folder = trimmedRoot.isEmpty ? "/" : trimmedRoot
+        } else {
+            folder = trimmedRoot + "/" + relative
+        }
         let path = relative.isEmpty ? trimmedRoot + "/" + name : folder + "/" + name
         let serverPath = relative.isEmpty
             ? trimmedServer + "/" + name : trimmedServer + "/" + relative + "/" + name
@@ -1262,7 +1541,8 @@ final class Replica {
             path: path,
             serverPath: serverPath,
             size: slots[index].size,
-            mtimeNs: slots[index].mtimeNs
+            mtimeNs: slots[index].mtimeNs,
+            source: source
         )
         rowCache[slotID] = row
         return row
@@ -1331,6 +1611,9 @@ final class Library {
     private let queue = DispatchQueue(label: "fav.library", qos: .userInitiated)
     private let specific = DispatchSpecificKey<Void>()
     private var replica: Replica?
+    private lazy var local = LocalIndex(cacheDirectory: cacheDirectory, queue: queue) {
+        [weak self] in self?.localDidChange()
+    }
     private var timer: DispatchSourceTimer?
     private var syncInFlight = false
     private var snapshotInFlight = false
@@ -1371,6 +1654,7 @@ final class Library {
 
     func start() {
         queue.async {
+            self.local.applySettings()
             guard self.timer == nil else {
                 self.syncNow()
                 return
@@ -1378,6 +1662,17 @@ final class Library {
             if !self.loadFromCache() { self.fetchSnapshot() }
             self.startTimer()
             if self.replica != nil { self.syncOnce() }
+        }
+    }
+
+    func restartLocal() {
+        queue.async { self.local.restart() }
+    }
+
+    private func localDidChange() {
+        DispatchQueue.main.async { [weak self] in
+            self?.onSync?()
+            self?.onNote?()
         }
     }
 
@@ -1453,14 +1748,32 @@ final class Library {
 
     func search(_ text: String, limit: Int, completion: @escaping ([UInt32], Double) -> Void) {
         queue.async {
-            guard let replica = self.replica else {
-                DispatchQueue.main.async { completion([], 0) }
-                return
-            }
             let started = CFAbsoluteTimeGetCurrent()
-            let hits = replica.search(text, limit: limit)
+            let parsed = Replica.parse(text)
+            let mask = parsed.sourceMask
+            let cap = limit > 0 ? limit : 0
+            var localHits: [UInt32] = []
+            var shareHits: [UInt32] = []
+            if mask & 2 != 0, self.local.ready, let localReplica = self.local.replica {
+                localHits = localReplica.search(text, limit: cap).map { $0 | localSlotBit }
+            }
+            if mask & 1 != 0, let replica = self.replica {
+                shareHits = replica.search(text, limit: cap)
+            }
+            var combined: [UInt32]
+            if localHits.isEmpty {
+                combined = shareHits
+            } else if shareHits.isEmpty {
+                combined = localHits
+            } else {
+                combined = localHits
+                combined.append(contentsOf: shareHits)
+                if cap > 0, combined.count > cap {
+                    combined.removeLast(combined.count - cap)
+                }
+            }
             let elapsed = (CFAbsoluteTimeGetCurrent() - started) * 1000
-            DispatchQueue.main.async { completion(hits, elapsed) }
+            DispatchQueue.main.async { completion(combined, elapsed) }
         }
     }
 
@@ -1469,11 +1782,10 @@ final class Library {
         completion: @escaping ([UInt32]) -> Void
     ) {
         queue.async {
-            guard let replica = self.replica else {
-                DispatchQueue.main.async { completion(hits) }
-                return
-            }
-            let sorted = replica.sorted(hits, by: key, ascending: ascending)
+            let sorted = Replica.mergedSort(
+                share: self.replica, local: self.local.replica, hits: hits, key: key,
+                ascending: ascending
+            )
             DispatchQueue.main.async { completion(sorted) }
         }
     }
@@ -1482,15 +1794,36 @@ final class Library {
         onQueue { replica?.describe(slot) }
     }
 
+    /// Resolves a tagged hit id (share slots have no tag, local slots carry
+    /// `localSlotBit`).
+    func describe(tagged id: UInt32) -> RowDescriptor? {
+        onQueue {
+            if id & localSlotBit != 0 {
+                guard let localReplica = self.local.replica,
+                      let row = localReplica.describe(id & ~localSlotBit) else { return nil }
+                return RowDescriptor(
+                    slot: id, name: row.name, folder: row.folder, isDir: row.isDir,
+                    path: row.path, serverPath: row.serverPath, size: row.size,
+                    mtimeNs: row.mtimeNs, source: row.source
+                )
+            }
+            return self.replica?.describe(id)
+        }
+    }
+
     var syncNote: String {
         onQueue {
-            if !noteText.isEmpty { return noteText }
-            guard let replica else { return "library loading…" }
+            let localNote = local.note
+            func withLocal(_ base: String) -> String {
+                localNote.isEmpty ? base : base + " · " + localNote
+            }
+            if !noteText.isEmpty { return withLocal(noteText) }
+            guard let replica else { return withLocal("library loading…") }
             guard lastSync > Date(timeIntervalSince1970: 0) else {
-                return "\(replica.count.formatted()) files · syncing…"
+                return withLocal("\(replica.count.formatted()) files · syncing…")
             }
             let age = Int(Date().timeIntervalSince(lastSync))
-            return "\(replica.count.formatted()) files · synced \(max(age, 0))s ago"
+            return withLocal("\(replica.count.formatted()) files · synced \(max(age, 0))s ago")
         }
     }
 

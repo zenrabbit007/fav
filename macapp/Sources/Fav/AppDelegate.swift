@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWatcher: AnyCancellable?
     private var visibilityObservers: [Any] = []
     private var libraryTarget = ""
+    private var localTarget = ""
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -174,21 +175,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A new host/port/token/root means a different index: rebuild the replica.
     private func observeSettings() {
         libraryTarget = Self.target(of: settings)
+        localTarget = Self.localTarget(of: settings)
         settingsWatcher = settings.objectWillChange
             .debounce(for: .seconds(0.5), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }
                 let target = Self.target(of: self.settings)
-                guard target != self.libraryTarget else { return }
-                self.libraryTarget = target
-                favLog("settings changed, reloading library")
-                Library.shared.restart()
+                if target != self.libraryTarget {
+                    self.libraryTarget = target
+                    favLog("settings changed, reloading library")
+                    Library.shared.restart()
+                }
+                let localTarget = Self.localTarget(of: self.settings)
+                if localTarget != self.localTarget {
+                    self.localTarget = localTarget
+                    favLog("local index settings changed: \(localTarget)")
+                    Library.shared.restartLocal()
+                }
             }
     }
 
     private static func target(of settings: Settings) -> String {
         "\(settings.scheme)://\(settings.host):\(settings.port)|\(settings.token)"
             + "|\(settings.fingerprint)|\(settings.serverRoot)"
+    }
+
+    private static func localTarget(of settings: Settings) -> String {
+        "\(settings.localHome)|\(settings.localApplications)|\(settings.localExternal)"
+            + "|\(settings.localWholeDisk)"
     }
 
     /// Closing the window keeps the app (and the hotkey) alive; Dock click reopens.
@@ -663,6 +677,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .path:
                     let af = a.folder.lowercased(), bf = b.folder.lowercased()
                     ordered = af == bf ? a.name.lowercased() <= b.name.lowercased() : af < bf
+                case .source:
+                    ordered = true
                 }
                 if !ordered { inversions += 1 }
             }
@@ -807,7 +823,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func settingsAction() {
         if configWindow == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 460, height: 600),
+                contentRect: NSRect(x: 0, y: 0, width: 480, height: 720),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false

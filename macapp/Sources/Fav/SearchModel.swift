@@ -155,6 +155,7 @@ final class SearchModel: ObservableObject {
         case .path: label = "Path"
         case .size: label = "Size"
         case .mtime: label = "Date Modified"
+        case .source: label = "Source"
         }
         status = "\(hits.count.formatted()) matches · sorted by \(label)"
             + " \(ascending ? "↑" : "↓") · " + Library.shared.syncNote
@@ -194,14 +195,14 @@ final class SearchModel: ObservableObject {
         guard index >= 0, index < hits.count else { return nil }
         let slot = hits[index]
         if let cached = rowCache[slot] { return cached }
-        guard let row = Library.shared.describe(slot) else { return nil }
+        guard let row = Library.shared.describe(tagged: slot) else { return nil }
         if rowCache.count > 2000 { rowCache.removeAll(keepingCapacity: true) }
         rowCache[slot] = row
         return row
     }
 
     func selectedRow() -> RowDescriptor? {
-        if let selection, let row = Library.shared.describe(selection) { return row }
+        if let selection, let row = Library.shared.describe(tagged: selection) { return row }
         return row(at: 0)
     }
 
@@ -354,13 +355,13 @@ final class SearchModel: ObservableObject {
         var rows: [RowDescriptor] = []
         var remaining = selected
         for slot in hits where remaining.contains(slot) {
-            if let row = Library.shared.describe(slot) { rows.append(row) }
+            if let row = Library.shared.describe(tagged: slot) { rows.append(row) }
             remaining.remove(slot)
             if remaining.isEmpty { break }
         }
         // selections that survived a re-query but left the result set
         for slot in remaining {
-            if let row = Library.shared.describe(slot) { rows.append(row) }
+            if let row = Library.shared.describe(tagged: slot) { rows.append(row) }
         }
         return rows
     }
@@ -379,20 +380,23 @@ final class SearchModel: ObservableObject {
         // only stat per row for hand-sized selections; 900k round trips over SMB
         // would take minutes, and the mount check below already covers "not mounted"
         let mounted = FileManager.default.fileExists(atPath: Settings.shared.macRoot)
-        let local =
-            mounted
-            ? (rows.count <= 200 ? rows.filter { FileManager.default.fileExists(atPath: $0.path) } : rows)
-            : []
+        let existing = rows.filter { row in
+            if row.source == .local {
+                return rows.count > 200 || FileManager.default.fileExists(atPath: row.path)
+            }
+            guard mounted else { return false }
+            return rows.count > 200 || FileManager.default.fileExists(atPath: row.path)
+        }
 
-        guard !local.isEmpty else {
+        guard !existing.isEmpty else {
             pasteboard.setString(rows.map(\.path).joined(separator: "\n"), forType: .string)
             status =
-                "Share not mounted — copied \(rows.count == 1 ? "the path" : "\(rows.count) paths") instead"
+                "Files not available — copied \(rows.count == 1 ? "the path" : "\(rows.count) paths") instead"
             return true
         }
 
-        pasteboard.writeObjects(local.map { URL(fileURLWithPath: $0.path) as NSURL })
-        status = "Copied \(local.count) item\(local.count == 1 ? "" : "s")"
+        pasteboard.writeObjects(existing.map { URL(fileURLWithPath: $0.path) as NSURL })
+        status = "Copied \(existing.count) item\(existing.count == 1 ? "" : "s")"
         return true
     }
 
@@ -483,7 +487,7 @@ final class SearchModel: ObservableObject {
             .filter { FileManager.default.fileExists(atPath: $0.path) }
             .map { URL(fileURLWithPath: $0.path) }
         guard !urls.isEmpty else {
-            status = "Quick Look needs the share mounted at \(Settings.shared.macRoot)"
+            status = "Quick Look needs the file on disk (is the share mounted?)"
             return
         }
         PreviewPanel.shared.onNavigate = { [weak self] delta in

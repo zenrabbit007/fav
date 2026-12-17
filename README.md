@@ -430,6 +430,48 @@ Two caveats worth knowing:
   would, so a share that is not mounted gets a status-bar message instead of a
   preview.
 
+### Local Mac index (opt-in)
+
+Local indexing is off by default; enable roots in **Settings ▸ Local Mac index**:
+
+- Home folder (`~`)
+- `/Applications`
+- Local external volumes under `/Volumes` (network mounts such as the SMB share are never picked up here — the share index covers them)
+- Whole system disk (`/`)
+
+The indexer runs inside Fav while it is open: a filesystem scan builds a
+`FAVSNAP2` snapshot in `~/Library/Application Support/Fav/local.snap`, the same
+`Replica` engine answers searches, and an **FSEvents** stream (`0.4 s` latency)
+reconciles changed directories — including newly created directory trees and
+removals — through the same `apply` path the server journal uses. The cache is
+saved five seconds after changes, paired with the FSEvents event id so a
+restart replays whatever happened while Fav was closed; dropped FSEvents
+history triggers a background rebuild. Changing the root selection rebuilds the
+index.
+
+Local and share results are **merged** in one list. The **Source** column shows
+`Local` (teal) or `SMB`, and the same label is sortable. Narrow a query with:
+
+| Token | Meaning |
+|---|---|
+| `local:` | local entries only (`!share:` / `smb:off` are equivalent) |
+| `share:` / `smb:` | share entries only (`!local:` is equivalent) |
+| `local: share:` | impossible — no results |
+
+Heavy/system folders are excluded by default: `~/Library/Caches`,
+`~/Library/Developer`, `~/Library/Logs`, `.git`, `node_modules`, `.venv`,
+`__pycache__`, Time Machine (`Backups.backupdb`, `.MobileBackups`), `.DS_Store`,
+`/System`, `/private/var/{vm,folders,db,log,tmp}`, `/private/tmp`, `/dev`,
+`/net`, `/home`, `/cores`, `/Library/Caches`; a whole-disk scan skips `/Volumes`
+(external volumes are indexed separately when selected).
+
+macOS privacy controls apply: Pages/Documents/Desktop/Downloads trigger a
+one-time consent prompt, and protected locations (Mail, Messages, Safari data,
+other apps' containers) need **Full Disk Access** for Fav in System Settings →
+Privacy & Security. Folders that cannot be read are skipped and counted in the
+status bar (`local 524,808 · 496 skipped · watching` on this Mac with Home and
+/Applications: ~15 s first build, 25 MB cache, 496 folders skipped).
+
 ### No result limit, and why it is instant
 
 `Fav.app` does not query the server per keystroke: it searches the local replica
@@ -503,7 +545,8 @@ times), `--synctest <query> <seconds>` (watch a query while the share changes),
 `--keytest` (arrow-key navigation through the result list), `--pacetest`
 (0.5 s / 2 s / 30 s polling transitions), `--qtest <snapshot> <query>...`
 (run queries against a snapshot file with no server) and `--qsort <snapshot>
-<query>` (time each column sort).
+<query>` (time each column sort), `--sorttest` (drive the table's
+sort delegate for every column, including merged local + share hits).
 
 The first request may trigger macOS's "local network" permission prompt — allow
 it, or the app cannot reach the NAS.
@@ -552,6 +595,7 @@ Query syntax (the app, the CLI and the server share one grammar):
 | `dm:>2026-01-01`, `dm:2026-12-17` | date comparison / exact day |
 | `regex:^report.*pdf`, `regex:"foo bar"` | POSIX extended regular expression over the name |
 | `case:` / `case:off` / `case:REPORT` | switch to case-sensitive matching (`case:REPORT` also searches `REPORT`) |
+| `local:` / `share:` / `smb:` | source filter for the merged local + share list (`!local:`, `!share:` invert) |
 
 `in:`/`path:` and slash terms match the **directory** part of the path, so
 `projects/` selects that subtree on both the server and the local replica. An
