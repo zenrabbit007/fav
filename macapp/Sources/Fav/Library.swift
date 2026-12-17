@@ -412,7 +412,8 @@ final class Replica {
         hits.reserveCapacity(min(cap, 4096))
 
         // Single plain substring, case-insensitive: one memmem pass is the fast path.
-        if groups.count == 1, groups[0].count == 1, !groups[0][0].negated,
+        if !parsed.caseSensitive, groups.count == 1, groups[0].count == 1,
+           !groups[0][0].negated,
            case .substring(let needle) = groups[0][0].predicate, !needle.isEmpty {
             lcArena.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }

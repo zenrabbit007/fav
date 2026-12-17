@@ -33,16 +33,30 @@ options:
 
 query:
   substring        case-insensitive, anywhere in the name
-  ^prefix          name starts with
-  suffix$          name ends with
-  ext:pdf          filter by extension
-  is:dir is:file   filter by type
-  several words    all must match
+  ^prefix suffix$  anchored match
+  a b | c !d       AND, OR, NOT
+  "whole name"     exact whole-name match
+  *.pdf  IMG_?     wildcards
+  ext:pdf;docx     extensions; audio: video: pic: doc: exe: folder:
+  in:folder        directory scope (or projects/report)
+  size:>100mb      size comparison
+  dm:today         date range (today, thisweek, >2026-01-01, ...)
+  regex:pattern    extended regular expression
+  case:            case-sensitive matching
 EOF
 }
 
 LIMIT="$SMBSEARCH_LIMIT"
 MODE=print
+
+# Local UTC offset in minutes, so dm:today/thisweek mean the user's day even
+# when the server runs in another time zone.
+zone="$(date +%z)"
+tz_sign=1
+case "$zone" in -*) tz_sign=-1 ;; esac
+tz_hours=$((10#${zone:1:2}))
+tz_mins=$((10#${zone:3:2}))
+tz_offset=$(( tz_sign * (tz_hours * 60 + tz_mins) ))
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -84,6 +98,7 @@ request() {
     --data-urlencode "q=$QUERY"
     --data "format=$format"
     --data "limit=$LIMIT"
+    --data "tz=$tz_offset"
   )
   [ -n "$SMBSEARCH_TOKEN" ] && args+=(--header "X-Token: $SMBSEARCH_TOKEN")
   curl "${args[@]}" ${TLS_ARGS[@]+"${TLS_ARGS[@]}"} "$BASE_URL"
@@ -126,7 +141,7 @@ case "$MODE" in
     cargs=(
       --get --silent --show-error --fail-with-body --max-time 20
       --data-urlencode "q=$QUERY"
-      --data "limit=1" --data "total=1"
+      --data "limit=1" --data "total=1" --data "tz=$tz_offset"
     )
     [ -n "$SMBSEARCH_TOKEN" ] && cargs+=(--header "X-Token: $SMBSEARCH_TOKEN")
     curl "${cargs[@]}" ${TLS_ARGS[@]+"${TLS_ARGS[@]}"} "$BASE_URL" |

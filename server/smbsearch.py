@@ -658,11 +658,25 @@ def normalize_scope(value: str) -> str | None:
     paths are made relative so either the server or the client path can be
     pasted."""
     text = value.replace("\\", "/").lower()
+    stripped = False
     for prefix in (SERVER_ROOT, MAC_PREFIX):
         prefix = (prefix or "").rstrip("/").lower()
         if prefix and (text == prefix or text.startswith(prefix + "/")):
             text = text[len(prefix) :]
+            stripped = True
             break
+    if not stripped and text.startswith("/"):
+        # A client may mount the share at any path (typically /Volumes/<share>).
+        # We know the share name (the root's basename), so a path containing
+        # "/<share>/" is treated as relative from there.
+        base = os.path.basename((SERVER_ROOT or "").rstrip("/")).lower()
+        if base:
+            marker = "/" + base
+            at = text.find(marker + "/")
+            if at >= 0:
+                text = text[at + len(marker) :]
+            elif text.endswith(marker):
+                text = ""
     text = "/".join(part for part in text.split("/") if part not in ("", "."))
     return text or None
 
@@ -696,42 +710,54 @@ def _scan_tokens(query: str) -> list[str]:
     return tokens
 
 
-def _day_start(day: datetime.date) -> int:
-    return int(time.mktime(datetime.datetime(day.year, day.month, day.day).timetuple())) * 1_000_000_000
+def _day_start(day: datetime.date, tz: int | None = None) -> int:
+    """Midnight of `day` as epoch ns. tz is minutes east of UTC; None means
+    the server's local time zone."""
+    if tz is None:
+        return int(time.mktime(datetime.datetime(day.year, day.month, day.day).timetuple())) * 1_000_000_000
+    utc = datetime.datetime(day.year, day.month, day.day, tzinfo=datetime.timezone.utc)
+    return int(utc.timestamp() - tz * 60) * 1_000_000_000
 
 
-def _mtime_predicate(value: str):
-    today = datetime.datetime.now().date()
+def _today(tz: int | None) -> datetime.date:
+    if tz is None:
+        return datetime.datetime.now().date()
+    zone = datetime.timezone(datetime.timedelta(minutes=tz))
+    return datetime.datetime.now(datetime.timezone.utc).astimezone(zone).date()
+
+
+def _mtime_predicate(value: str, tz: int | None = None):
+    today = _today(tz)
     if value == "today":
-        return ("mtime", _day_start(today), _day_start(today + datetime.timedelta(days=1)))
+        return ("mtime", _day_start(today, tz), _day_start(today + datetime.timedelta(days=1), tz))
     if value == "yesterday":
         start = today - datetime.timedelta(days=1)
-        return ("mtime", _day_start(start), _day_start(today))
+        return ("mtime", _day_start(start, tz), _day_start(today, tz))
     if value in ("thisweek", "lastweek"):
         monday = today - datetime.timedelta(days=today.weekday())
         start = monday if value == "thisweek" else monday - datetime.timedelta(days=7)
-        return ("mtime", _day_start(start), _day_start(start + datetime.timedelta(days=7)))
+        return ("mtime", _day_start(start, tz), _day_start(start + datetime.timedelta(days=7), tz))
     if value in ("thismonth", "lastmonth"):
         first = today.replace(day=1)
         if value == "lastmonth":
             first = (first - datetime.timedelta(days=1)).replace(day=1)
         following = (first + datetime.timedelta(days=32)).replace(day=1)
-        return ("mtime", _day_start(first), _day_start(following))
+        return ("mtime", _day_start(first, tz), _day_start(following, tz))
     if value == "thisyear":
         first = today.replace(month=1, day=1)
-        return ("mtime", _day_start(first), _day_start(first.replace(year=first.year + 1)))
+        return ("mtime", _day_start(first, tz), _day_start(first.replace(year=first.year + 1), tz))
     for op in (">=", "<=", ">", "<"):
         if value.startswith(op):
             try:
                 day = datetime.date.fromisoformat(value[len(op) :])
             except ValueError:
                 return ("never",)
-            return ("mtime_cmp", op, _day_start(day))
+            return ("mtime_cmp", op, _day_start(day, tz))
     try:
         day = datetime.date.fromisoformat(value)
     except ValueError:
         return ("never",)
-    return ("mtime", _day_start(day), _day_start(day + datetime.timedelta(days=1)))
+    return ("mtime", _day_start(day, tz), _day_start(day + datetime.timedelta(days=1), tz))
 
 
 def _size_predicate(value: str):
@@ -780,7 +806,7 @@ def _plain_clauses(text: str):
     return clauses
 
 
-def _atom_predicates(atom: str):
+def _atom_predicates(atom: str, tz: int | None = None):
     """Turn one atom (`!ext:pdf;docx`, `"My File.txt"`, `projects/report`)
     into a list of (negated, predicate) clauses and an optional case flag."""
     clauses = []
@@ -825,7 +851,7 @@ def _atom_predicates(atom: str):
             if scope:
                 clauses.append((negated, ("scope", scope)))
         elif key in ("size", "dm"):
-            predicate = _size_predicate(value) if key == "size" else _mtime_predicate(value)
+            predicate = _size_predicate(value) if key == "size" else _mtime_predicate(value, tz)
             clauses.append((negated, predicate))
         elif key == "regex":
             if value:
@@ -867,7 +893,7 @@ def _atom_predicates(atom: str):
     return clauses, case_flag
 
 
-def parse_query(query: str):
+def parse_query(query: str, tz: int | None = None):
     """Returns (groups, case_sensitive): a query is OR of groups, each group
     is an AND of (negated, predicate) clauses."""
     groups: list[list[tuple[bool, tuple]]] = []
@@ -879,7 +905,7 @@ def parse_query(query: str):
                 groups.append(current)
                 current = []
             continue
-        clauses, flag = _atom_predicates(token)
+        clauses, flag = _atom_predicates(token, tz)
         if flag is not None:
             case_sensitive = flag
         current.extend(clauses)
@@ -970,8 +996,8 @@ def _predicate_sql(predicate: tuple, case_sensitive: bool) -> tuple[str, list]:
     return "0", []
 
 
-def build_conditions(query: str) -> tuple[list[str], list]:
-    groups, case_sensitive = parse_query(query)
+def build_conditions(query: str, tz: int | None = None) -> tuple[list[str], list]:
+    groups, case_sensitive = parse_query(query, tz)
     if not groups:
         return ["0"], []
     group_sql: list[str] = []
@@ -995,9 +1021,9 @@ def _fav_regex(value: str | None, pattern: str, ignore_case: int) -> int:
         return 0
 
 
-def search(conn: sqlite3.Connection, query: str, limit: int) -> list[tuple]:
+def search(conn: sqlite3.Connection, query: str, limit: int, tz: int | None = None) -> list[tuple]:
     conn.create_function("fav_regex", 3, _fav_regex)
-    conditions, args = build_conditions(query)
+    conditions, args = build_conditions(query, tz)
     sql = "SELECT e.path, e.name, e.is_dir FROM entries e"
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)
@@ -1006,9 +1032,9 @@ def search(conn: sqlite3.Connection, query: str, limit: int) -> list[tuple]:
     return conn.execute(sql, args).fetchall()
 
 
-def count_matches(conn: sqlite3.Connection, query: str) -> int:
+def count_matches(conn: sqlite3.Connection, query: str, tz: int | None = None) -> int:
     conn.create_function("fav_regex", 3, _fav_regex)
-    conditions, args = build_conditions(query)
+    conditions, args = build_conditions(query, tz)
     sql = "SELECT count(*) FROM entries e"
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)
@@ -1342,11 +1368,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"query": term, "count": 0, "elapsed_ms": 0.0, "results": []})
             return
 
+        try:
+            tz = int((query.get("tz") or [""])[0])
+            if not -840 <= tz <= 840:
+                tz = None
+        except ValueError:
+            tz = None
+
         started = time.perf_counter()
         try:
             conn = sqlite3.connect(STORE.db_path, timeout=5)
             conn.execute("PRAGMA case_sensitive_like=ON")
-            rows = search(conn, term, limit)
+            rows = search(conn, term, limit, tz)
             conn.close()
         except sqlite3.Error as exc:
             self._json(500, {"error": str(exc)})
@@ -1356,7 +1389,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return_total = sqlite3.connect(f"file:{STORE.db_path}?mode=ro", uri=True)
                 return_total.execute("PRAGMA case_sensitive_like=ON")
-                total = count_matches(return_total, term)
+                total = count_matches(return_total, term, tz)
                 return_total.close()
             except sqlite3.Error:
                 total = None

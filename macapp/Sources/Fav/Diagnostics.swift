@@ -90,10 +90,12 @@ enum LibraryTest {
     }
 
     private static func serverTotal(_ query: String) -> Int {
+        let tz = TimeZone.current.secondsFromGMT() / 60
         guard let url = Settings.shared.url(path: "/search", query: [
             URLQueryItem(name: "q", value: query),
             URLQueryItem(name: "limit", value: "1"),
             URLQueryItem(name: "total", value: "1"),
+            URLQueryItem(name: "tz", value: String(tz)),
         ]) else { return -1 }
         var request = URLRequest(url: url)
         Settings.shared.applyToken(to: &request)
