@@ -127,6 +127,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        if CommandLine.arguments.contains("--idletest") {
+            Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    let ok = self?.runIdleTest() ?? false
+                    favLog("idletest: \(ok ? "PASS" : "FAIL")")
+                    exit(ok ? 0 : 1)
+                }
+            }
+        }
+
         if CommandLine.arguments.contains("--sorttest") {
             Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -673,6 +683,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && types.contains("public.file-url") && previewOpened && previewClosed
             && pasteHandled && copied && cutLeftPasteboardEmpty && copyAgain && moveHandled
             && moved && originalsGone
+    }
+
+    // MARK: - idle refresh self test
+
+    /// With local indexing enabled, unrelated filesystem activity must not bump
+    /// the hit list (and so must not reload the table) while idle.
+    private func runIdleTest() -> Bool {
+        showWindow()
+        func wait(_ seconds: TimeInterval) {
+            RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+        }
+        model.query = "report"
+        let deadline = Date().addingTimeInterval(60)
+        while Date() < deadline && !model.status.contains("watching") {
+            wait(0.5)
+        }
+        guard model.status.contains("watching") else {
+            favLog("idletest: local index not watching (status=\(model.status))")
+            return false
+        }
+        wait(1.5)
+        let before = model.hitsRevision
+        wait(15)
+        let after = model.hitsRevision
+
+        func containsFile(_ path: String) -> Bool {
+            for index in model.hits.indices {
+                if model.row(at: index)?.path == path { return true }
+            }
+            return false
+        }
+        let probe = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("report-idletest-\(getpid()).txt")
+        try? "x".write(to: probe, atomically: true, encoding: .utf8)
+        wait(2.5)
+        let afterAdd = model.hitsRevision
+        let found = containsFile(probe.path)
+        try? FileManager.default.removeItem(at: probe)
+        wait(2.5)
+        let afterRemove = model.hitsRevision
+        let gone = !containsFile(probe.path)
+        favLog(
+            "idletest: hits=\(model.hits.count) idle=\(before)->\(after) "
+                + "add=\(afterAdd) found=\(found) remove=\(afterRemove) gone=\(gone) "
+                + "status=\(model.status)"
+        )
+        return before == after && afterAdd != after && found && afterRemove != afterAdd && gone
     }
 
     // MARK: - sort self test

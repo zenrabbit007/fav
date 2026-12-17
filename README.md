@@ -459,11 +459,17 @@ Local and share results are **merged** in one list. The **Source** column shows
 | `local: smb:` | impossible — no results |
 
 Heavy/system folders are excluded by default: `~/Library/Caches`,
-`~/Library/Developer`, `~/Library/Logs`, `.git`, `node_modules`, `.venv`,
-`__pycache__`, Time Machine (`Backups.backupdb`, `.MobileBackups`), `.DS_Store`,
-`/System`, `/private/var/{vm,folders,db,log,tmp}`, `/private/tmp`, `/dev`,
-`/net`, `/home`, `/cores`, `/Library/Caches`; a whole-disk scan skips `/Volumes`
-(external volumes are indexed separately when selected).
+`~/Library/Developer`, `~/Library/Logs`, `~/Library/Application Support/Fav`
+(Fav's own cache, so saving the index never re-triggers it), `.git`,
+`node_modules`, `.venv`, `__pycache__`, Time Machine (`Backups.backupdb`,
+`.MobileBackups`), `.DS_Store`, `/System`, `/private/var/{vm,folders,db,log,tmp}`,
+`/private/tmp`, `/dev`, `/net`, `/home`, `/cores`, `/Library/Caches`; a
+whole-disk scan skips `/Volumes` (external volumes are indexed separately when
+selected).
+
+Local index changes are debounced and only refresh the result list when hits
+actually change — background writes elsewhere on disk do not reload the table
+or move the selection.
 
 macOS privacy controls apply: Pages/Documents/Desktop/Downloads trigger a
 one-time consent prompt, and protected locations (Mail, Messages, Safari data,
@@ -547,7 +553,9 @@ times), `--synctest <query> <seconds>` (watch a query while the share changes),
 (0.5 s / 2 s / 30 s polling transitions), `--qtest <snapshot> <query>...`
 (run queries against a snapshot file with no server) and `--qsort <snapshot>
 <query>` (time each column sort), `--sorttest` (drive the table's
-sort delegate for every column, including merged local + share hits).
+sort delegate for every column, including merged local + share hits), and
+`--idletest` (with local indexing on: no idle hit-list reloads, plus live
+add/remove detection).
 
 The first request may trigger macOS's "local network" permission prompt — allow
 it, or the app cannot reach the NAS.

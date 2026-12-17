@@ -109,7 +109,7 @@ enum LocalSupport {
         return filtered.sorted()
     }
 
-    static func makeRules() -> Rules {
+    static func makeRules(cacheDirectory: String = "") -> Rules {
         let home = normalized(FileManager.default.homeDirectoryForCurrentUser.path)
         var prefixes = [
             "/System", "/private/var/vm", "/private/var/folders", "/private/var/db",
@@ -120,6 +120,13 @@ enum LocalSupport {
             prefixes.append(home + "/Library/Caches")
             prefixes.append(home + "/Library/Developer")
             prefixes.append(home + "/Library/Logs")
+            // Fav's own cache (local snapshot, token) must never be indexed or
+            // watched: saving the cache would otherwise dirty the index again
+            // and loop every few seconds.
+            prefixes.append(home + "/Library/Application Support/Fav")
+        }
+        if !cacheDirectory.isEmpty {
+            prefixes.append(normalized(cacheDirectory))
         }
         return Rules(excludedPrefixes: prefixes, excludedNames: excludedDirectoryNames)
     }
@@ -425,6 +432,7 @@ final class LocalIndex {
     private let snapshotURL: URL
     private let metaURL: URL
     private let bodyURL: URL
+    private let cachePath: String
     private let watcherQueue = DispatchQueue(label: "fav.local.fsevents")
     private let buildQueue = DispatchQueue(label: "fav.local.build", qos: .utility)
     private let writeQueue = DispatchQueue(label: "fav.local.cache", qos: .utility)
@@ -449,6 +457,7 @@ final class LocalIndex {
     private var nextID: UInt32 = 1
     private var snapshotDirty = false
     private var saveWork: DispatchWorkItem?
+    private var notifyWork: DispatchWorkItem?
 
     private struct CacheMeta: Codable {
         let version: Int
@@ -465,6 +474,7 @@ final class LocalIndex {
         self.snapshotURL = cacheDirectory.appendingPathComponent("local.snap")
         self.metaURL = cacheDirectory.appendingPathComponent("local.json")
         self.bodyURL = cacheDirectory.appendingPathComponent("local.snap.body")
+        self.cachePath = LocalSupport.normalized(cacheDirectory.path)
     }
 
     var count: Int { replica?.count ?? 0 }
@@ -478,6 +488,23 @@ final class LocalIndex {
     }
 
     // MARK: lifecycle (library queue)
+
+    private func notifyNow() {
+        notifyWork?.cancel()
+        notifyWork = nil
+        onChange()
+    }
+
+    /// Coalesce bursts of filesystem activity into one search refresh.
+    private func scheduleChangeNotification() {
+        notifyWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.notifyWork = nil
+            self?.onChange()
+        }
+        notifyWork = work
+        queue.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
 
     func applySettings() {
         let resolved = LocalSupport.resolvedRoots(Settings.shared)
@@ -494,6 +521,8 @@ final class LocalIndex {
         buildGeneration += 1
         building = false
         saveWork?.cancel()
+        notifyWork?.cancel()
+        notifyWork = nil
     }
 
     private func configure(roots: [String]) {
@@ -501,14 +530,16 @@ final class LocalIndex {
         buildGeneration += 1
         building = false
         saveWork?.cancel()
+        notifyWork?.cancel()
+        notifyWork = nil
         pendingPaths.removeAll()
         pendingOverflow = false
         self.roots = roots
-        self.rules = roots.isEmpty ? nil : LocalSupport.makeRules()
+        self.rules = roots.isEmpty ? nil : LocalSupport.makeRules(cacheDirectory: cachePath)
         clearReplica()
         guard !roots.isEmpty else {
             statusText = ""
-            onChange()
+            notifyNow()
             return
         }
         if loadCache(roots: roots) {
@@ -522,7 +553,7 @@ final class LocalIndex {
             buildBaselineEventID = watcher?.latestEventID ?? 0
             startBuild(roots: roots)
         }
-        onChange()
+        notifyNow()
     }
 
     private func clearReplica() {
@@ -576,7 +607,7 @@ final class LocalIndex {
     private func startBuild(roots: [String]) {
         building = true
         let generation = buildGeneration
-        let rules = self.rules ?? LocalSupport.makeRules()
+        let rules = self.rules ?? LocalSupport.makeRules(cacheDirectory: cachePath)
         let snapshotURL = self.snapshotURL
         let bodyURL = self.bodyURL
         buildQueue.async { [weak self] in
@@ -605,11 +636,11 @@ final class LocalIndex {
         case .failure(let error):
             if replica == nil { statusText = "local index failed: \(error.localizedDescription)" }
             favLog("local index: build failed: \(error.localizedDescription)")
-            onChange()
+            notifyNow()
         case .success(let info):
             guard let data = try? Data(contentsOf: snapshotURL) else {
                 statusText = "local index unreadable"
-                onChange()
+                notifyNow()
                 return
             }
             let fresh = Replica(displayRoot: "/", serverRoot: "/", source: .local)
@@ -617,7 +648,7 @@ final class LocalIndex {
                 try fresh.load(data)
             } catch {
                 statusText = "local index malformed"
-                onChange()
+                notifyNow()
                 return
             }
             fresh.compact()
@@ -639,7 +670,7 @@ final class LocalIndex {
                 scheduleSave()
             }
             favLog("local index: built \(info.count) entries (dirs \(info.dirs), denied \(info.denied))")
-            onChange()
+            notifyNow()
         }
     }
 
@@ -652,7 +683,7 @@ final class LocalIndex {
         startWatcher(sinceWhen: FSEventStreamEventId(kFSEventStreamEventIdSinceNow))
         buildBaselineEventID = watcher?.latestEventID ?? 0
         startBuild(roots: roots)
-        onChange()
+        notifyNow()
     }
 
     // MARK: events / reconcile
@@ -698,7 +729,7 @@ final class LocalIndex {
         let changed = processPaths(fresh)
         if changed {
             scheduleSave()
-            onChange()
+            scheduleChangeNotification()
         }
     }
 

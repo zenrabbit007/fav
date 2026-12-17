@@ -38,7 +38,9 @@ final class SearchModel: ObservableObject {
     private var revision = 0
     private var sortRevision = 0
     private var searchInFlight = false
-    private var pendingSearch: String?
+    private var pendingSearchText: String?
+    private var pendingQuiet = false
+    private var unsortedHits: [UInt32] = []
     private var rowCache: [UInt32: RowDescriptor] = [:]
 
     @Published private(set) var sortKey: Replica.SortKey?
@@ -65,71 +67,83 @@ final class SearchModel: ObservableObject {
         rowCache.removeAll(keepingCapacity: true)
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if rerun, !text.isEmpty {
-            // debounced: a sync can land mid-layout, and a rescan per change is wasteful
-            scheduleSearch()
+            scheduleSearch(quiet: true)
         } else if text.isEmpty {
-            status = Library.shared.syncNote
+            setStatus(Library.shared.syncNote)
         }
+    }
+
+    private func setStatus(_ text: String) {
+        if status != text { status = text }
     }
 
     // MARK: - searching
 
     /// Search on every keystroke. While a scan is in flight, only the latest
     /// text is remembered and run next, so fast typing never queues stale scans.
-    func scheduleSearch() {
+    /// `quiet` refreshes (sync/index changes) avoid flashing the busy spinner.
+    func scheduleSearch(quiet: Bool = false) {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             revision += 1
-            pendingSearch = nil
+            pendingSearchText = nil
+            pendingQuiet = false
             hits = []
+            unsortedHits = []
             selection = nil
             selected = []
             anchorIndex = nil
-            status = ""
+            setStatus("")
             busy = false
             return
         }
         if searchInFlight {
-            pendingSearch = text
+            if pendingSearchText == nil {
+                pendingQuiet = quiet
+            } else {
+                pendingQuiet = pendingQuiet && quiet
+            }
+            pendingSearchText = text
             return
         }
-        performSearch(text)
+        performSearch(text, quiet: quiet)
     }
 
-    func performSearch(_ text: String) {
+    func performSearch(_ text: String, quiet: Bool = false) {
         revision += 1
         let expected = revision
         searchInFlight = true
-        busy = true
+        if !quiet { busy = true }
         Library.shared.search(text, limit: Settings.shared.limit) { [weak self] hits, elapsed in
             guard let self else { return }
             self.searchInFlight = false
-            if self.revision != expected {
-                if let pending = self.pendingSearch, pending == self.query.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    self.pendingSearch = nil
-                    self.performSearch(pending)
-                }
-                return
-            }
-            if let pending = self.pendingSearch {
-                self.pendingSearch = nil
-                if pending != text {
-                    self.performSearch(pending)
+            if let pending = self.pendingSearchText {
+                let pendingQuiet = self.pendingQuiet
+                self.pendingSearchText = nil
+                self.pendingQuiet = false
+                if self.revision != expected || pending != text {
+                    self.performSearch(pending, quiet: pendingQuiet)
                     return
                 }
             }
+            guard self.revision == expected else { return }
             self.apply(hits: hits, elapsed: elapsed)
         }
     }
 
     private func apply(hits: [UInt32], elapsed: Double) {
-        self.hits = hits
-        busy = false
-        rowCache.removeAll(keepingCapacity: true)
+        if busy { busy = false }
         let noun = hits.count == 1 ? "match" : "matches"
-        status =
+        setStatus(
             "\(hits.count.formatted()) \(noun) · \(Int(elapsed.rounded())) ms · "
-            + Library.shared.syncNote
+                + Library.shared.syncNote
+        )
+        // A background refresh that yields the same hits must not reload the
+        // table, reset selection/scroll, or re-sort.
+        guard hits != unsortedHits else { return }
+        unsortedHits = hits
+        self.hits = hits
+        rowCache.removeAll(keepingCapacity: true)
         if let selection, hits.contains(selection) {
             selectionIndex = hits.firstIndex(of: selection)
             anchorIndex = selectionIndex
@@ -157,8 +171,10 @@ final class SearchModel: ObservableObject {
         case .mtime: label = "Date Modified"
         case .source: label = "Source"
         }
-        status = "\(hits.count.formatted()) matches · sorted by \(label)"
-            + " \(ascending ? "↑" : "↓") · " + Library.shared.syncNote
+        setStatus(
+            "\(hits.count.formatted()) matches · sorted by \(label)"
+                + " \(ascending ? "↑" : "↓") · " + Library.shared.syncNote
+        )
     }
 
     private func applySort() {
