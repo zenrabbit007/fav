@@ -64,6 +64,25 @@ struct ResultsTable: NSViewRepresentable {
     @ObservedObject var model: SearchModel
     var onEscape: () -> Void
 
+    static func sortKey(forColumn identifier: String) -> Replica.SortKey? {
+        switch identifier {
+        case "name": return .name
+        case "path": return .path
+        case "size": return .size
+        case "date", "mtime": return .mtime
+        default: return nil
+        }
+    }
+
+    static func columnIdentifier(for key: Replica.SortKey) -> String {
+        switch key {
+        case .name: return "name"
+        case .path: return "path"
+        case .size: return "size"
+        case .mtime: return "date"
+        }
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator(model: model, onEscape: onEscape)
     }
@@ -209,9 +228,13 @@ extension ResultsTable {
             }
             if let key = model.sortKey {
                 let existing = table.sortDescriptors.first
-                if existing?.key != key.rawValue || existing?.ascending != model.sortAscending {
+                let existingKey = existing?.key.flatMap(ResultsTable.sortKey(forColumn:))
+                if existingKey != key || existing?.ascending != model.sortAscending {
                     table.sortDescriptors = [
-                        NSSortDescriptor(key: key.rawValue, ascending: model.sortAscending)
+                        NSSortDescriptor(
+                            key: ResultsTable.columnIdentifier(for: key),
+                            ascending: model.sortAscending
+                        )
                     ]
                 }
             }
@@ -348,7 +371,8 @@ extension ResultsTable {
 
         func tableView(_ tableView: NSTableView, sortDescriptorsDidChange old: [NSSortDescriptor]) {
             guard let descriptor = tableView.sortDescriptors.first,
-                  let key = Replica.SortKey(rawValue: descriptor.key ?? "")
+                  let identifier = descriptor.key,
+                  let key = ResultsTable.sortKey(forColumn: identifier)
             else { return }
             model.setSort(key: key, ascending: descriptor.ascending)
         }
@@ -361,8 +385,8 @@ extension ResultsTable {
 
         @objc func doubleClicked(_ sender: Any?) {
             guard let table = tableView else { return }
-            let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
-            guard row >= 0, let descriptor = model.row(at: row) else { return }
+            let row = table.clickedRow
+            guard row >= 0, row < model.hits.count, let descriptor = model.row(at: row) else { return }
             model.select(index: row)
             model.open(descriptor)
         }

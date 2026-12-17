@@ -149,7 +149,14 @@ final class SearchModel: ObservableObject {
         sortKey = key
         sortAscending = ascending
         applySort()
-        status = "\(hits.count.formatted()) matches · sorted by \(key.rawValue)"
+        let label: String
+        switch key {
+        case .name: label = "Name"
+        case .path: label = "Path"
+        case .size: label = "Size"
+        case .mtime: label = "Date Modified"
+        }
+        status = "\(hits.count.formatted()) matches · sorted by \(label)"
             + " \(ascending ? "↑" : "↓") · " + Library.shared.syncNote
     }
 

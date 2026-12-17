@@ -114,6 +114,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        if CommandLine.arguments.contains("--sorttest") {
+            Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    let ok = self?.runSortTest() ?? false
+                    favLog("sorttest: \(ok ? "PASS" : "FAIL")")
+                    exit(ok ? 0 : 1)
+                }
+            }
+        }
+
         if CommandLine.arguments.contains("--resulttest") {
             // a timer (not a dispatch block) so nested run loops keep draining the main queue
             Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
@@ -605,6 +615,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && types.contains("public.file-url") && previewOpened && previewClosed
             && pasteHandled && copied && cutLeftPasteboardEmpty && copyAgain && moveHandled
             && moved && originalsGone
+    }
+
+    // MARK: - sort self test
+
+    /// Exercises the real table's sort-descriptor delegate for every column.
+    private func runSortTest() -> Bool {
+        showWindow()
+        let deadline = Date().addingTimeInterval(6)
+        while !(NSApp.isActive && window.isKeyWindow) && Date() < deadline {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        func wait(_ seconds: TimeInterval) {
+            RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+        }
+        func findTable(_ view: NSView?) -> NSTableView? {
+            guard let view else { return nil }
+            if let table = view as? NSTableView { return table }
+            for subview in view.subviews {
+                if let found = findTable(subview) { return found }
+            }
+            return nil
+        }
+        model.query = "report"
+        wait(1.5)
+        guard let table = findTable(window.contentView), model.hits.count > 5 else {
+            favLog("sorttest: no table or no hits (hits=\(model.hits.count))")
+            return false
+        }
+        let dataSource = table.dataSource
+        var allOK = true
+        for (column, key) in [("size", Replica.SortKey.size), ("date", .mtime), ("name", .name), ("path", .path)] {
+            table.sortDescriptors = [NSSortDescriptor(key: column, ascending: true)]
+            dataSource?.tableView?(table, sortDescriptorsDidChange: [])
+            wait(1.2)
+            var inversions = 0
+            let sample = min(model.hits.count, 300)
+            for index in 1..<max(sample, 1) {
+                guard let a = model.row(at: index - 1), let b = model.row(at: index) else { continue }
+                let ordered: Bool
+                switch key {
+                case .size: ordered = a.size <= b.size
+                case .mtime: ordered = a.mtimeNs <= b.mtimeNs
+                case .name: ordered = a.name.lowercased() <= b.name.lowercased()
+                case .path:
+                    let af = a.folder.lowercased(), bf = b.folder.lowercased()
+                    ordered = af == bf ? a.name.lowercased() <= b.name.lowercased() : af < bf
+                }
+                if !ordered { inversions += 1 }
+            }
+            let ok = model.sortKey == key && model.sortAscending && inversions == 0
+            allOK = allOK && ok
+            favLog(
+                "sorttest: \(column) key=\(model.sortKey?.rawValue ?? "nil") "
+                    + "asc=\(model.sortAscending) sample=\(sample) inversions=\(inversions) "
+                    + "status=\(model.status) \(ok ? "ok" : "FAIL")"
+            )
+        }
+        return allOK
     }
 
     // MARK: - pacing self test
