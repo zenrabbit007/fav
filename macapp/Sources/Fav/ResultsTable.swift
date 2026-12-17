@@ -87,14 +87,16 @@ struct ResultsTable: NSViewRepresentable {
         table.style = .plain
         table.focusRingType = .none
         table.gridStyleMask = []
-        table.autosaveName = "FavResultsTable"
+        table.autosaveName = "FavResultsTableV2"
+        table.frame = NSRect(x: 0, y: 0, width: 760, height: 0)
+        table.autoresizingMask = [.width]
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
 
         let columns: [(String, String, CGFloat, CGFloat)] = [
-            ("name", "Name", 300, 140),
-            ("path", "Path", 380, 120),
-            ("size", "Size", 90, 60),
-            ("date", "Date Modified", 170, 90),
+            ("name", "Name", 230, 120),
+            ("path", "Path", 270, 100),
+            ("size", "Size", 80, 56),
+            ("date", "Date Modified", 150, 84),
         ]
         for (identifier, title, width, minWidth) in columns {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
@@ -119,6 +121,7 @@ struct ResultsTable: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.sync()
+        context.coordinator.fitColumnsIfNeeded(in: scrollView)
     }
 }
 
@@ -133,6 +136,7 @@ extension ResultsTable {
         private var syncedSelected: Set<UInt32> = []
         private var syncedCursor: UInt32?
         private var observers: [NSObjectProtocol] = []
+        private var didFitColumns = false
 
         private static let dateFormatter: DateFormatter = {
             let formatter = DateFormatter()
@@ -178,6 +182,14 @@ extension ResultsTable {
                 MainActor.assumeIsolated { self?.focusResults() }
             }
             observers.append(observer)
+        }
+
+        /// Let the Date column absorb the spare width once the view has a real
+        /// size, the way Finder's last column does.
+        func fitColumnsIfNeeded(in scrollView: NSScrollView) {
+            guard !didFitColumns, scrollView.bounds.width > 0, let table = tableView else { return }
+            didFitColumns = true
+            table.sizeLastColumnToFit()
         }
 
         private func focusResults() {

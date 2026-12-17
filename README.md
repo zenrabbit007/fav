@@ -8,7 +8,7 @@ query that index. `smbsearch` runs on the server, keeps a SQLite FTS5 index in
 sync with `inotify`, and answers HTTP queries in single-digit milliseconds.
 
 ```
-Fav.app (⌥⌘Space)  ─── /snapshot (11 MB gz, once) ──┐
+Fav.app (⌥⌘Space)  ─── /snapshot (16 MB gz, once) ──┐
    │ replica in RAM   ◀── /changes?since=N (2 s poll) ─┤
    │ queries locally                                   │
 fav (CLI)          ──┐                                 ├─▶  smbsearch
@@ -29,10 +29,11 @@ Measured on a 937k-entry share (Ubuntu 26.04, 12-core box, 7.9 TiB):
 | Query 1–2 char CJK (`报告`) (server) | 0.6 – 1.3 ms |
 | Query with suffix `2024$` (server) | ~68 ms (full scan, rare) |
 | Query, `fav` on the Mac (HTTP) | 15 – 45 ms |
-| **Query in Fav.app (local replica, no limit)** | **9 – 13 ms warm, ~25 ms after idle** |
-| Replica snapshot over the network | 11 MB gz, **1.4 s** on LAN (raw 30 MB) |
+| **Query in Fav.app (local replica, no limit)** | **13 – 30 ms substring; 20 – 75 ms filters/boolean; 140 – 320 ms regex** |
+| Replica snapshot over the network | 16 MB gz, **~2 s** on LAN (raw 43 MB) |
 | Replica warm start from disk cache | ~200 ms, then deltas only |
-| `report` = 516 hits, `a` = 540,969 hits | 13.1 ms / 8.7 ms, exact counts |
+| `report` = 516 hits, `a` = 540,969 hits | 13 ms / 30 ms, exact counts |
+| Sort 540k hits by Name / Path / Size / Date | 140 ms / 220 ms / 90 ms / 60 ms |
 | New file visible (server: inotify → journal) | **0.5 – 5 ms** |
 | New file visible in Fav.app | ≤ 2 s idle, **≤ 0.5 s while typing**, instant on ⌥⌘Space |
 | New file visible (dir without a watch, budget exhausted) | ≤ 10 s (0 such dirs here now) |
@@ -431,16 +432,21 @@ Two caveats worth knowing:
 
 ### No result limit, and why it is instant
 
-`Fav.app` does not query the server per keystroke. On launch it downloads the
-whole index as a compact blob — `(id, parent id, name, is_dir)` for every entry,
-30 MB raw / 11 MB gzip — and keeps it in RAM:
+`Fav.app` does not query the server per keystroke: it searches the local replica
+on every keystroke. On launch it downloads the whole index as a compact blob —
+`(id, parent id, name, is_dir, size, mtime_ns)` for every entry, 43 MB raw /
+16 MB gzip — and keeps it in RAM:
 
-- **names only, no paths**: paths are rebuilt from parent ids on demand, so the
-  blob is 24 MB instead of 79 MB, and a directory rename stays a single row.
+- **no paths**: paths are rebuilt from parent ids on demand, so the blob stays
+  much smaller than a list of full paths, and a directory rename stays a single
+  row.
+- **metadata**: size and mtime travel with each entry, which is what makes the
+  Size/Date columns, column sorting and `size:`/`dm:` queries local and instant.
 - **two arenas** (lower-cased for matching, original for display), kept dense in
-  slot order, so a query is one `memmem` pass over ~20 MB: 9–13 ms while typing,
-  ~25 ms for the first keystroke after a long idle (40 MB of pages to fault back
-  in), and no search index at all.
+  slot order, so a plain query is one `memmem` pass over ~20 MB: ~13–30 ms while
+  typing, and no search index at all. Queries with wildcards, filters, boolean
+  terms or `case:` make one full scan with per-entry checks (~20–75 ms); `regex:`
+  compiles a POSIX extended regex and costs ~150–320 ms on 937k names.
 - **results are ids**, not strings: a 540,969-match query costs 2 MB of
   `[UInt32]`, and the list view materialises only visible rows — hence no
   200-result cap anywhere.
@@ -456,9 +462,10 @@ whole index as a compact blob — `(id, parent id, name, is_dir)` for every entr
 - cache lives in `~/Library/Application Support/Fav/`; if the NAS is unreachable
   the app still searches the last known state.
 
-Costs: ~60 MB resident, and the local matcher has to agree with the server's SQL
-matcher — `--libtest` compares both on a fixed query set (currently 22 queries,
-all exact).
+Costs: ~100 MB resident (43 MB snapshot data plus the two name arenas and
+replica slots), and the local matcher has to agree with the server's SQL matcher
+— `--libtest` compares both on a fixed query set (currently 61 queries, all
+exact).
 
 It is registered to start at login via
 `~/Library/LaunchAgents/com.max.fav.plist`; remove that file + `launchctl bootout
@@ -494,7 +501,9 @@ a window to PNG and exit), `--copytest` (verifies ⌘C/⌘V through the menu),
 `--libtest` (local vs server match counts), `--bench <query>... [n]` (raw scan
 times), `--synctest <query> <seconds>` (watch a query while the share changes),
 `--keytest` (arrow-key navigation through the result list), `--pacetest`
-(0.5 s / 2 s / 30 s polling transitions).
+(0.5 s / 2 s / 30 s polling transitions), `--qtest <snapshot> <query>...`
+(run queries against a snapshot file with no server) and `--qsort <snapshot>
+<query>` (time each column sort).
 
 The first request may trigger macOS's "local network" permission prompt — allow
 it, or the app cannot reach the NAS.
