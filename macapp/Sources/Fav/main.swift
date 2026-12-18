@@ -33,6 +33,10 @@ if CommandLine.arguments.contains("--libtest") {
     exit(LibraryTest.run())
 }
 
+if CommandLine.arguments.contains("--scopetest") {
+    exit(FinderScopeTest.run())
+}
+
 if let index = CommandLine.arguments.firstIndex(of: "--selftest") {
     let query = index + 1 < CommandLine.arguments.count ? CommandLine.arguments[index + 1] : "report"
     exit(SelfTest.run(query: query))

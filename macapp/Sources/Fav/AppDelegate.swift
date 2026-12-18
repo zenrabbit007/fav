@@ -997,8 +997,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let fragment = FinderScope.fragment(for: folder.path, macRoot: settings.macRoot)
-        model.query = fragment.isEmpty ? "" : "in:\"\(fragment)\" "
+        model.query = FinderScope.query(for: folder.path, macRoot: settings.macRoot)
         favLog("service: folder=\(folder.path) query=\(model.query)")
         showWindow()
         DispatchQueue.main.async {
@@ -1008,16 +1007,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Turns a Finder folder into an `in:` fragment: relative to the mount when the
-/// folder is inside it, otherwise the folder's own name.
+/// Builds the prefilled query for Finder's "Search in Fav". Folders inside the
+/// SMB mount stay on the share with a mount-relative scope; every other folder
+/// stays local and uses its absolute path, so the two sources never mix and
+/// same-named folders elsewhere are not matched.
 enum FinderScope {
-    static func fragment(for path: String, macRoot: String) -> String {
-        var root = macRoot
-        while root.count > 1, root.hasSuffix("/") { root.removeLast() }
-        if !root.isEmpty, path == root { return "" }
-        if !root.isEmpty, path.hasPrefix(root + "/") {
-            return String(path.dropFirst(root.count + 1))
+    static func query(for path: String, macRoot: String) -> String {
+        let folder = trimmed(path)
+        let root = trimmed(macRoot)
+        if !root.isEmpty, folder == root {
+            return "smb: "
         }
-        return (path as NSString).lastPathComponent
+        if !root.isEmpty, folder.hasPrefix(root + "/") {
+            return scoped("smb", fragment: String(folder.dropFirst(root.count + 1)))
+        }
+        if folder == "/" || folder.isEmpty {
+            return "local: "
+        }
+        return scoped("local", fragment: folder)
+    }
+
+    private static func trimmed(_ path: String) -> String {
+        var value = path
+        while value.count > 1, value.hasSuffix("/") { value.removeLast() }
+        return value
+    }
+
+    private static func scoped(_ source: String, fragment: String) -> String {
+        fragment.isEmpty ? "\(source): " : "\(source): in:\"\(fragment)\" "
     }
 }

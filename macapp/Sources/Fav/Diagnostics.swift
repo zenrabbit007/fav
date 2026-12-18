@@ -197,6 +197,42 @@ enum Bench {
 }
 
 
+/// `--scopetest`: checks the query built for Finder's "Search in Fav".
+enum FinderScopeTest {
+    static func run() -> Int32 {
+        let cases: [(path: String, macRoot: String, expected: String, mask: UInt8, scope: String?)] = [
+            ("/Volumes/data/Downloads", "/Volumes/data", "smb: in:\"Downloads\" ", 1, "downloads"),
+            ("/Volumes/data", "/Volumes/data", "smb: ", 1, nil),
+            ("/Volumes/data/", "/Volumes/data/", "smb: ", 1, nil),
+            ("/Volumes/data/drivers/tools", "/Volumes/data", "smb: in:\"drivers/tools\" ", 1, "drivers/tools"),
+            ("/Users/max/Downloads", "/Volumes/data", "local: in:\"/Users/max/Downloads\" ", 2, "users/max/downloads"),
+            ("/Applications/Utilities", "/Volumes/data", "local: in:\"/Applications/Utilities\" ", 2, "applications/utilities"),
+            ("/", "/Volumes/data", "local: ", 2, nil),
+            ("/Volumes/data-old/Downloads", "/Volumes/data", "local: in:\"/Volumes/data-old/Downloads\" ", 2, "volumes/data-old/downloads"),
+        ]
+        var failures = 0
+        for item in cases {
+            let actual = FinderScope.query(for: item.path, macRoot: item.macRoot)
+            let parsed = Replica.parse(actual)
+            let scopeText = parsed.groups
+                .flatMap { $0 }
+                .compactMap { clause -> String? in
+                    guard case .scope(let needle) = clause.predicate else { return nil }
+                    return String(decoding: needle, as: UTF8.self)
+                }
+                .first
+            let ok = actual == item.expected
+                && parsed.sourceMask == item.mask && scopeText == item.scope
+            if !ok {
+                failures += 1
+                print("FAIL \(item.path): got \(actual.debugDescription) mask=\(parsed.sourceMask) scope=\(scopeText ?? "nil") expected \(item.expected.debugDescription) mask=\(item.mask) scope=\(item.scope ?? "nil")")
+            }
+        }
+        print(failures == 0 ? "scopetest: PASS" : "scopetest: FAIL (\(failures))")
+        return failures == 0 ? 0 : 1
+    }
+}
+
 /// `--qtest <snapshot> <query>...`: run queries against a snapshot file with
 /// no server involved (used to check the local parser against the server's).
 enum QueryTest {

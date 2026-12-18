@@ -357,8 +357,11 @@ AutoMounter. Neither is needed here.
 ### Search from a folder in Finder
 
 Right-click a folder → **Quick Actions → Search in Fav**. The app comes forward
-with the query prefilled, e.g. `in:"drivers/tools" `, and you keep typing to
-narrow inside that folder.
+with the query prefilled, and you keep typing to narrow inside that folder.
+The source filter follows the folder: a folder on the SMB mount gets
+`smb: in:"drivers/tools" ` (mount-relative scope), while a local folder gets
+its full local path such as `local: in:"/Users/you/Downloads" `. That keeps
+the two sources from mixing even when both have a folder with the same name.
 
 The item is declared in `Info.plist` (`NSServices`, folder-only, Finder-only) and
 the app registers itself as the services provider at launch. It appears under
